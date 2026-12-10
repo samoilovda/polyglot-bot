@@ -154,13 +154,18 @@ Answer with strictly valid JSON:
 The "languages" object must contain exactly these keys: {json.dumps(CULTURE_ORDER)}."""
 
 
+def _plain(value):
+    """Строка без фигурных скобок: выделение нужно только в текстах цитаты."""
+    return re.sub(r"[{}]+", "", str(value or "")).strip()
+
+
 def parse_lesson(data, quote, culture):
     """Проверяет ответ модели. Возвращает {"meaning_en": str, "context_en": str, "bridge_en": str, "languages": {key: {word, ipa, text}}}."""
-    meaning = str(data.get("meaning_en", "")).strip()
+    meaning = _plain(data.get("meaning_en"))
     if not meaning:
         raise ValueError("missing meaning_en")
-    context_en = str(data.get("context_en") or data.get("context") or "").strip()
-    bridge_en = str(data.get("bridge_en") or data.get("bridge") or "").strip()
+    context_en = _plain(data.get("context_en") or data.get("context"))
+    bridge_en = _plain(data.get("bridge_en") or data.get("bridge"))
     languages = data.get("languages") or {}
     result = {}
     for key in CULTURE_ORDER:
@@ -171,7 +176,7 @@ def parse_lesson(data, quote, culture):
         if key == culture and re.sub(r"\{+|\}+", "", text).strip() != quote["text"].strip():
             text = quote["text"]  # модель исказила оригинал — берём как есть, без выделения
         result[key] = {
-            "word": str(item.get("word", "")).strip(),
+            "word": _plain(item.get("word")),
             "ipa": str(item.get("ipa", "")).strip(),
             "text": text,
         }
