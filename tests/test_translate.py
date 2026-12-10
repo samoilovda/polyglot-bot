@@ -38,6 +38,20 @@ def test_valid_response(monkeypatch):
     assert lesson["languages"]["es"]["ipa"] == "/i-es/"
 
 
+def test_braces_stay_only_in_quotation_texts():
+    data = _lesson_json()
+    data.update(
+        meaning_en="The deep {{delight}} of it.", context_en="On {{delight}}.", bridge_en="{{delícia}} and {{delicia}}."
+    )
+    data["languages"]["es"]["word"] = "{{delicia}}"
+    lesson = main.parse_lesson(data, QUOTE, "ru")
+    assert lesson["meaning_en"] == "The deep delight of it."
+    assert lesson["context_en"] == "On delight."
+    assert lesson["bridge_en"] == "delícia and delicia."
+    assert lesson["languages"]["es"]["word"] == "delicia"
+    assert "{{" in lesson["languages"]["es"]["text"]
+
+
 def test_markdown_wrapped_json(monkeypatch):
     payload = "```json\n" + json.dumps(_lesson_json()) + "\n```"
     monkeypatch.setattr(main.requests, "post", lambda *a, **k: FakeResponse(payload))
