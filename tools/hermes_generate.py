@@ -9,19 +9,25 @@ from tempfile import TemporaryDirectory
 MAX_PROMPT_BYTES = 32 * 1024
 
 
-def main(agent_path, provider, model):
-    if os.environ.get("SSH_ORIGINAL_COMMAND"):
-        raise SystemExit("This key accepts a prompt on stdin only")
+def read_prompt():
     data = sys.stdin.buffer.read(MAX_PROMPT_BYTES + 1)
     if not data.strip() or len(data) > MAX_PROMPT_BYTES:
         raise SystemExit("Expected a non-empty UTF-8 prompt of at most 32 KiB")
-    prompt = data.decode("utf-8")
+    return data.decode("utf-8")
 
+
+def main(agent_path, provider, model):
+    if os.environ.get("SSH_ORIGINAL_COMMAND"):
+        raise SystemExit("This key accepts a prompt on stdin only")
     os.chdir("/")
     sys.path.insert(0, agent_path)
     os.environ.update(HERMES_SAFE_MODE="1", HERMES_IGNORE_USER_CONFIG="1", HERMES_IGNORE_RULES="1")
     with redirect_stdout(sys.stderr), TemporaryDirectory(prefix="polyglot-hermes-") as scratch:
         import hermes_bootstrap  # noqa: F401
+
+        # Hermes 1.0 may re-exec this script from the import above, so stdin is read only after it.
+        prompt = read_prompt()
+
         from hermes_cli.config import load_env
         from hermes_cli.runtime_provider import resolve_runtime_with_fallback
         from run_agent import AIAgent
