@@ -36,7 +36,7 @@ LANGS = {
     "pt-BR": {"flag": "🇧🇷", "name": "Brazilian Portuguese", "voice": "pt-BR-AntonioNeural", "level": "B1"},
     "uz-Latn": {"flag": "🇺🇿", "name": "Uzbek (Latin script, with oʻ and gʻ)", "voice": "uz-UZ-SardorNeural", "level": "B1"},
 }
-LANG_ORDER = list(LANGS)
+LANG_ORDER = [lang for lang in LANGS if lang != "uz-Latn"]  # узбекский снят 13.12 (решение владельца)
 
 
 def level_for(lang):

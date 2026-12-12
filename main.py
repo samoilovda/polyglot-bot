@@ -33,7 +33,8 @@ CAPTION_LIMIT = 1024  # лимит подписи к аудио в Telegram
 MESSAGE_LIMIT = 4096  # лимит обычного сообщения в Telegram
 
 # Порядок ротации культур (= ключи языков)
-CULTURE_ORDER = ["en_gb", "es", "pt_br", "uz", "ar", "ru"]
+# "uz" снят с ротации 13.12 (решение владельца); цитаты и настройки оставлены
+CULTURE_ORDER = ["en_gb", "es", "pt_br", "ar", "ru"]
 
 CULTURES = {
     "en_gb": {"flag": "🇬🇧", "lang_name": "British English", "title": "British wisdom", "voice": "en-GB-RyanNeural"},

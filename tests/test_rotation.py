@@ -39,7 +39,7 @@ def test_pick_ignores_short_quotes(tmp_path):
 
 def _run_main(monkeypatch, tmp_path, send_ok):
     state_path = tmp_path / "state.json"
-    state_path.write_text(json.dumps({"next_culture_index": 5, "posted_ids": []}))
+    state_path.write_text(json.dumps({"next_culture_index": 4, "posted_ids": []}))
     monkeypatch.setattr(main, "STATE_PATH", str(state_path))
     monkeypatch.setattr(main, "DRY_RUN", False)
     monkeypatch.setattr(main, "GENERATE_CARD", False)
@@ -66,4 +66,4 @@ def test_success_advances_and_wraps(monkeypatch, tmp_path):
 def test_failed_send_keeps_state(monkeypatch, tmp_path):
     code, state = _run_main(monkeypatch, tmp_path, False)
     assert code == 1
-    assert state == {"next_culture_index": 5, "posted_ids": []}
+    assert state == {"next_culture_index": 4, "posted_ids": []}
