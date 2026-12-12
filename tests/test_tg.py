@@ -55,3 +55,19 @@ def test_photo_caption_is_the_compacted_one(monkeypatch, tmp_path):
     assert main.send_telegram("long " * 300, card_path=str(card)) is True
     method, kwargs = sent[0]
     assert method == "sendPhoto" and kwargs["data"]["caption"] == "short"
+
+
+@pytest.mark.parametrize("exc, unknown", [
+    (requests.ConnectTimeout("connect timed out"), False),
+    (requests.ConnectionError("NewConnectionError: Failed to establish a new connection"), False),
+    (requests.ReadTimeout("read timed out"), True),
+    (requests.ConnectionError("Connection aborted. RemoteDisconnected"), True),
+])
+def test_unknown_only_when_request_may_have_arrived(monkeypatch, exc, unknown):
+    def boom(url, **k):
+        raise exc
+
+    monkeypatch.setattr(tg.requests, "post", boom)
+    with pytest.raises(tg.TelegramError) as e:
+        tg.call(TOKEN, "sendMessage", json={})
+    assert isinstance(e.value, tg.TelegramUnknown) is unknown
