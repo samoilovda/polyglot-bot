@@ -101,13 +101,13 @@ def _prep_main(monkeypatch, files):
 
 
 def test_main_partial_send_then_resume_does_not_repost_video(cfg, files, monkeypatch, tmp_path):
-    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 5, "posted_ids": []})
+    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 4, "posted_ids": []})
     _prep_main(monkeypatch, files)
     sender = Sender(fail={1: tg.TelegramError("sendMessage: HTTP 500 boom")})
     monkeypatch.setattr(tg, "call", sender)
     assert main.main() == 1
     st = json.loads(path.read_text())
-    assert st["pending"]["parts"] == {"video": 100} and st["pending"]["culture_index"] == 5 and st["posted_ids"] == []
+    assert st["pending"]["parts"] == {"video": 100} and st["pending"]["culture_index"] == 4 and st["posted_ids"] == []
     quote_id = st["pending"]["quote_id"]
     sender2 = Sender()
     monkeypatch.setattr(tg, "call", sender2)
@@ -119,8 +119,8 @@ def test_main_partial_send_then_resume_does_not_repost_video(cfg, files, monkeyp
 
 
 def test_resume_after_crash_before_commit_commits_without_sending(cfg, monkeypatch, tmp_path):
-    pending = {"slot": NOW_SLOT, "quote_id": "ru-x-1", "culture_index": 5, "message": "m", "plan": ["video"], "parts": {"video": 5}}
-    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 5, "posted_ids": [], "pending": pending})
+    pending = {"slot": NOW_SLOT, "quote_id": "ru-x-1", "culture_index": 4, "message": "m", "plan": ["video"], "parts": {"video": 5}}
+    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 4, "posted_ids": [], "pending": pending})
     monkeypatch.setattr(main, "DRY_RUN", False)
     sender = Sender()
     monkeypatch.setattr(tg, "call", sender)
@@ -130,7 +130,7 @@ def test_resume_after_crash_before_commit_commits_without_sending(cfg, monkeypat
 
 
 def test_unknown_result_marks_slot_done_and_alerts(cfg, files, alerts, monkeypatch, tmp_path):
-    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 5, "posted_ids": []})
+    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 4, "posted_ids": []})
     _prep_main(monkeypatch, files)
     monkeypatch.setattr(tg, "call", Sender(fail={0: unknown()}))
     assert main.main() == 0
@@ -140,7 +140,7 @@ def test_unknown_result_marks_slot_done_and_alerts(cfg, files, alerts, monkeypat
 
 
 def test_unknown_result_after_first_part_also_closes_slot(cfg, files, alerts, monkeypatch, tmp_path):
-    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 5, "posted_ids": []})
+    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 4, "posted_ids": []})
     _prep_main(monkeypatch, files)
     monkeypatch.setattr(tg, "call", Sender(fail={1: unknown()}))
     assert main.main() == 0
