@@ -7,6 +7,7 @@ Wants=network-online.target
 Type=oneshot
 User=polyglot
 EnvironmentFile=/srv/polyglot-bot/.env
+# Необязательно в .env: ALERT_CHAT_ID (личный чат для тревог) и WORDS_TG_CHAT_ID (посты слов тем же таймером).
 Environment=STATE_PATH=/srv/polyglot-bot/state/state.json PYTHONUNBUFFERED=1 PYTHONDONTWRITEBYTECODE=1
 Environment=PATH=/srv/polyglot-bot/venv/bin:/usr/bin:/bin
 WorkingDirectory=/srv/polyglot-bot/state

@@ -5,6 +5,7 @@ import random
 import re
 import subprocess
 import sys
+from datetime import datetime, timezone
 
 import requests
 
@@ -16,6 +17,7 @@ import tg
 # --- КОНФИГУРАЦИЯ ---
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN")
 TG_CHAT_ID = os.environ.get("TG_CHAT_ID")
+ALERT_CHAT_ID = os.environ.get("ALERT_CHAT_ID")  # личный чат владельца для тревог; не задан — только печать
 DRY_RUN = os.environ.get("DRY_RUN", "").strip().lower() in ("1", "true", "yes")
 SEND_AS_VOICE = os.environ.get("SEND_AS_VOICE", "true").strip().lower() in ("1", "true", "yes")
 GENERATE_CARD = os.environ.get("GENERATE_CARD", "true").strip().lower() in ("1", "true", "yes")
@@ -87,9 +89,82 @@ def load_state(path=STATE_PATH):
             state = json.load(f)
     except FileNotFoundError:
         return default_state()
+    if not isinstance(state, dict):
+        raise ValueError("state is not a JSON object")
     state.setdefault("next_culture_index", 0)
     state.setdefault("posted_ids", [])
     return state
+
+
+SLOT_RE = re.compile(r"\d{4}-\d{2}-\d{2}T\d{2}")
+
+
+def _valid_slot(value):
+    if not (isinstance(value, str) and SLOT_RE.fullmatch(value)):
+        return False
+    try:
+        datetime.strptime(value, "%Y-%m-%dT%H")
+    except ValueError:
+        return False
+    return True
+
+
+def parse_iso(value):
+    """ISO-время из состояния -> aware datetime или None."""
+    try:
+        dt = datetime.fromisoformat(value)
+    except (TypeError, ValueError):
+        return None
+    return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
+
+
+def validate_state(state):
+    """Бросает ValueError, если состояние повреждено: тогда ничего не отправляем."""
+    if not isinstance(state, dict):
+        raise ValueError("state is not a JSON object")
+    ids = state.get("posted_ids", [])
+    if not isinstance(ids, list) or not all(isinstance(i, str) for i in ids):
+        raise ValueError("posted_ids must be a list of strings")
+    for key in ("last_slot", "last_words_slot"):
+        if state.get(key) is not None and not _valid_slot(state[key]):
+            raise ValueError(f"{key} has a bad format: {state[key]!r}")
+    idx = state.get("next_culture_index", 0)
+    if isinstance(idx, bool) or not isinstance(idx, int) or not 0 <= idx < len(CULTURE_ORDER):
+        raise ValueError(f"next_culture_index out of range: {idx!r}")
+    for key in ("last_success_at", "last_alert_at"):
+        if state.get(key) is not None and parse_iso(state[key]) is None:
+            raise ValueError(f"{key} is not an ISO time: {state[key]!r}")
+    pending = state.get("pending")
+    if pending is not None:
+        pidx = pending.get("culture_index") if isinstance(pending, dict) else None
+        if (not isinstance(pending, dict) or not isinstance(pending.get("quote_id"), str) or not _valid_slot(pending.get("slot"))
+                or isinstance(pidx, bool) or not isinstance(pidx, int) or not 0 <= pidx < len(CULTURE_ORDER)
+                or not isinstance(pending.get("parts"), dict) or not isinstance(pending.get("message"), str)
+                or not isinstance(pending.get("plan"), list)):
+            raise ValueError("pending record is malformed")
+
+
+def load_valid_state():
+    state = load_state()
+    validate_state(state)
+    return state
+
+
+def alert(text):
+    """Сообщение владельцу (ALERT_CHAT_ID). Не бросает: нет чата или сбой отправки — только печать."""
+    print(f"ALERT: {text}")
+    if DRY_RUN or not ALERT_CHAT_ID or not TG_BOT_TOKEN:
+        return
+    try:
+        tg.call(TG_BOT_TOKEN, "sendMessage", timeout=30, data={"chat_id": ALERT_CHAT_ID, "text": text[:MESSAGE_LIMIT]})
+    except Exception as e:
+        print(f"Alert not delivered: {e}")
+
+
+def state_error(e):
+    print(f"ERROR: corrupt state, nothing sent: {e}")
+    alert(f"polyglot-bot: state is corrupt, nothing sent. {e}")
+    return 1
 
 
 def save_state(state, path=STATE_PATH):
@@ -160,27 +235,48 @@ def _plain(value):
     return re.sub(r"[{}]+", "", str(value or "")).strip()
 
 
+def _text_field(value, name, required=True):
+    """Строка из ответа модели; не-строки (null, числа, списки) отвергаем."""
+    if value is None and not required:
+        return ""
+    if not isinstance(value, str):
+        raise ValueError(f"{name} must be a string")
+    return value
+
+
+def _braces_balanced(text):
+    return not re.search(r"[{}]", re.sub(r"\{\{[^{}]*\}\}", "", text))
+
+
 def parse_lesson(data, quote, culture):
     """Проверяет ответ модели. Возвращает {"meaning_en": str, "context_en": str, "bridge_en": str, "languages": {key: {word, ipa, text}}}."""
-    meaning = _plain(data.get("meaning_en"))
+    if not isinstance(data, dict):
+        raise ValueError("lesson is not an object")
+    meaning = _plain(_text_field(data.get("meaning_en"), "meaning_en"))
     if not meaning:
         raise ValueError("missing meaning_en")
-    context_en = _plain(data.get("context_en") or data.get("context"))
-    bridge_en = _plain(data.get("bridge_en") or data.get("bridge"))
+    context_en = _plain(_text_field(data.get("context_en") or data.get("context"), "context_en", required=False))
+    bridge_en = _plain(_text_field(data.get("bridge_en") or data.get("bridge"), "bridge_en", required=False))
     languages = data.get("languages") or {}
+    if not isinstance(languages, dict):
+        raise ValueError("languages must be an object")
     result = {}
     for key in CULTURE_ORDER:
         item = languages.get(key) or {}
-        text = str(item.get("text", "")).strip()
+        if not isinstance(item, dict):
+            raise ValueError(f"bad entry for {key}")
+        text = _text_field(item.get("text"), f"text for {key}").strip()
         if not text:
             raise ValueError(f"missing text for {key}")
+        if not _braces_balanced(text):
+            raise ValueError(f"unbalanced braces in text for {key}")
+        ipa = _text_field(item.get("ipa", ""), f"ipa for {key}").strip()
+        if re.search(r"[{}\[\]]", ipa):
+            raise ValueError(f"braces or brackets in ipa for {key}")
+        word = _text_field(item.get("word", ""), f"word for {key}")
         if key == culture and re.sub(r"\{+|\}+", "", text).strip() != quote["text"].strip():
             text = quote["text"]  # модель исказила оригинал — берём как есть, без выделения
-        result[key] = {
-            "word": _plain(item.get("word")),
-            "ipa": str(item.get("ipa", "")).strip(),
-            "text": text,
-        }
+        result[key] = {"word": _plain(word), "ipa": ipa, "text": text}
     if not result[culture]["word"]:
         raise ValueError("missing word for original language")
     return {
@@ -398,8 +494,30 @@ def format_message(quote, culture, lesson):
 
 
 # --- ОТПРАВКА ---
-def send_telegram(message, audio_path=None, card_path=None, video_path=None, quote=None):
-    """Отправляет пост. Возвращает True только если сообщение реально доставлено."""
+UNKNOWN = "unknown"  # исход отправки неизвестен: запрос мог дойти до Telegram
+
+
+def _plan(has_video, has_card, has_audio, fits_caption):
+    """Части поста по порядку: video/photo/text/audio. По ним продолжаем после частичной отправки."""
+    if has_video:
+        return ["video"] if fits_caption else ["video", "text"]
+    if has_card:
+        return (["photo"] if fits_caption else ["photo", "text"]) + (["audio"] if has_audio else [])
+    if has_audio and fits_caption:
+        return ["audio"]
+    return ["text"] + (["audio"] if has_audio else [])
+
+
+def send_telegram(message, audio_path=None, card_path=None, video_path=None, quote=None, pending=None, save=None):
+    """Отправляет пост по частям. True — доставлен, False — известный сбой, UNKNOWN — исход неизвестен.
+
+    pending["parts"] — уже доставленные части {имя: message_id}; после каждой успешной вызывается save(),
+    а повторный вызов с тем же pending досылает только недостающее (pending["plan"] фиксирует состав частей).
+    """
+    if pending is None:
+        pending = {}
+    parts = pending.setdefault("parts", {})
+
     def call(method, **kwargs):
         return tg.call(TG_BOT_TOKEN, method, **kwargs)
 
@@ -408,133 +526,131 @@ def send_telegram(message, audio_path=None, card_path=None, video_path=None, quo
     has_card = bool(card_path and os.path.exists(card_path))
     caption_msg = compact_for_caption(message) if (has_video or has_card) else message
     fits_caption = visible_length(caption_msg) <= CAPTION_LIMIT
+    if not pending.get("plan"):
+        pending["plan"] = _plan(has_video, has_card, has_audio, fits_caption)
+    plan = pending["plan"]
+    caption_first = "text" not in plan  # подпись к видео/фото — если отдельного текстового сообщения нет
 
     title = quote.get("source") if quote else None
     performer = quote.get("author") if quote else None
 
-    def send_media_audio(reply_to=None):
-        if not has_audio:
-            return None
+    def send_part(name, root):
+        if name == "video":
+            data = {"chat_id": TG_CHAT_ID, "width": 1080, "height": 1350, "supports_streaming": "true"}
+            if caption_first:
+                data.update(caption=caption_msg, parse_mode="HTML")
+            with open(video_path, "rb") as f:
+                res = call("sendVideo", data=data, files={"video": f})
+            print("Telegram video card sent" + (" with caption in a single message." if caption_first else "."))
+        elif name == "photo":
+            data = {"chat_id": TG_CHAT_ID}
+            if caption_first:
+                data.update(caption=caption_msg, parse_mode="HTML")
+            with open(card_path, "rb") as f:
+                res = call("sendPhoto", data=data, files={"photo": f})
+            print("Telegram photo sent.")
+        elif name == "text":
+            body = {"chat_id": TG_CHAT_ID, "text": message[:MESSAGE_LIMIT], "parse_mode": "HTML"}
+            if root:
+                body["reply_to_message_id"] = root
+            res = call("sendMessage", json=body)
+            print("Telegram text message sent.")
+        else:
+            data = {"chat_id": TG_CHAT_ID}
+            if plan[0] == "audio":
+                data.update(caption=message, parse_mode="HTML")
+            if not SEND_AS_VOICE:
+                if title:
+                    data["title"] = title
+                if performer:
+                    data["performer"] = performer
+            if root:
+                data["reply_to_message_id"] = root
+            method, field = ("sendVoice", "voice") if SEND_AS_VOICE else ("sendAudio", "audio")
+            with open(audio_path, "rb") as f:
+                res = call(method, data=data, files={field: f})
+            print("Telegram audio sent.")
+        return res.get("message_id") if isinstance(res, dict) else None
+
+    root = None
+    for name in plan:
+        if name in parts:
+            if name != "audio":
+                root = parts[name]
+            continue
+        if name == "audio" and not has_audio:
+            continue  # при досылке звук не восстановился — он необязателен
+        optional = name == "audio" and plan[0] != "audio"
         try:
-            with open(audio_path, "rb") as f:
-                if SEND_AS_VOICE:
-                    data = {"chat_id": TG_CHAT_ID}
-                    if reply_to:
-                        data["reply_to_message_id"] = reply_to
-                    call("sendVoice", data=data, files={"voice": f})
-                    print("Telegram voice message sent.")
-                else:
-                    data = {"chat_id": TG_CHAT_ID}
-                    if title:
-                        data["title"] = title
-                    if performer:
-                        data["performer"] = performer
-                    if reply_to:
-                        data["reply_to_message_id"] = reply_to
-                    call("sendAudio", data=data, files={"audio": f})
-                    print("Telegram audio message sent.")
+            mid = send_part(name, root)
+        except tg.TelegramUnknown as e:
+            print(f"Telegram Error: {e}")
+            if optional:
+                continue
+            return UNKNOWN
         except Exception as e:
-            print(f"Telegram Audio Error: {e}")
+            print(f"Telegram {'Audio ' if optional else ''}Error: {e}")
+            if optional:
+                continue
+            return False
+        parts[name] = mid
+        if save:
+            save()
+        if name != "audio":
+            root = mid
+    return True
 
-    try:
-        # Сценарий 0 (основной): есть видео-карточка (картинка + звук в одном MP4)
-        if has_video:
-            with open(video_path, "rb") as video_file:
-                if fits_caption:
-                    call(
-                        "sendVideo",
-                        data={
-                            "chat_id": TG_CHAT_ID,
-                            "caption": caption_msg,
-                            "parse_mode": "HTML",
-                            "width": 1080,
-                            "height": 1350,
-                            "supports_streaming": "true",
-                        },
-                        files={"video": video_file},
-                    )
-                    print("Telegram video card with caption sent in a single message.")
-                else:
-                    sent_video = call(
-                        "sendVideo",
-                        data={
-                            "chat_id": TG_CHAT_ID,
-                            "width": 1080,
-                            "height": 1350,
-                            "supports_streaming": "true",
-                        },
-                        files={"video": video_file},
-                    )
-                    print("Telegram video card sent.")
-                    call(
-                        "sendMessage",
-                        json={
-                            "chat_id": TG_CHAT_ID,
-                            "text": message[:MESSAGE_LIMIT],
-                            "parse_mode": "HTML",
-                            "reply_to_message_id": sent_video["message_id"],
-                        },
-                    )
-                    print("Telegram text message sent (reply to video).")
-            return True
 
-        # Сценарий 1 (фолбэк): есть фото-карточка без видео
-        if has_card:
-            with open(card_path, "rb") as photo_file:
-                if fits_caption:
-                    sent_root = call(
-                        "sendPhoto",
-                        data={"chat_id": TG_CHAT_ID, "caption": caption_msg, "parse_mode": "HTML"},
-                        files={"photo": photo_file},
-                    )
-                    print("Telegram photo with caption sent.")
-                else:
-                    sent_root = call(
-                        "sendPhoto",
-                        data={"chat_id": TG_CHAT_ID},
-                        files={"photo": photo_file},
-                    )
-                    print("Telegram photo sent.")
-                    sent_text = call(
-                        "sendMessage",
-                        json={"chat_id": TG_CHAT_ID, "text": message[:MESSAGE_LIMIT], "parse_mode": "HTML", "reply_to_message_id": sent_root["message_id"]},
-                    )
-                    sent_root = sent_text
-                    print("Telegram text message sent (reply to photo).")
+def _commit(state, pending, unknown=False):
+    """Слот закрыт: цитата учтена, ротация сдвинута, pending снят — одной атомарной записью."""
+    state.setdefault("posted_ids", []).append(pending["quote_id"])
+    state["last_slot"] = pending["slot"]
+    state["next_culture_index"] = (pending["culture_index"] + 1) % len(CULTURE_ORDER)
+    state.pop("pending", None)
+    if not unknown:
+        state["last_success_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
+    save_state(state)
 
-            send_media_audio(reply_to=sent_root["message_id"])
-            return True
 
-        # Сценарий 2: карточки нет, но есть аудио и текст влезает в caption
-        if has_audio and fits_caption:
-            with open(audio_path, "rb") as f:
-                if SEND_AS_VOICE:
-                    call("sendVoice", data={"chat_id": TG_CHAT_ID, "caption": message, "parse_mode": "HTML"}, files={"voice": f})
-                    print("Telegram voice message with caption sent.")
-                else:
-                    data = {"chat_id": TG_CHAT_ID, "caption": message, "parse_mode": "HTML"}
-                    if title:
-                        data["title"] = title
-                    if performer:
-                        data["performer"] = performer
-                    call("sendAudio", data=data, files={"audio": f})
-                    print("Telegram audio message with caption sent.")
-            return True
+def _deliver(state, pending, message, quote, **files):
+    def save():
+        state["pending"] = pending
+        save_state(state)
 
-        # Сценарий 3: обычное текстовое сообщение + аудио вдогонку
-        sent = call("sendMessage", json={"chat_id": TG_CHAT_ID, "text": message[:MESSAGE_LIMIT], "parse_mode": "HTML"})
-        print("Telegram text message sent.")
-        send_media_audio(reply_to=sent["message_id"])
-        return True
+    result = send_telegram(message, quote=quote, pending=pending, save=save, **files)
+    if result == UNKNOWN:
+        alert(f"polyglot-bot: Telegram result unknown for quote {pending['quote_id']} (slot {pending['slot']}); "
+              "slot marked done, not retried. Check the channel for a missing or duplicated post.")
+        _commit(state, pending, unknown=True)
+        return 0
+    if not result:
+        print("Failed to send to Telegram; state not changed." if not pending["parts"] else
+              "Failed to send to Telegram; delivered parts are saved, the rest is retried next run.")
+        return 1
+    _commit(state, pending)
+    print("Workflow completed successfully!")
+    return 0
 
-    except Exception as e:
-        print(f"Telegram Error: {e}")
-        return False
+
+def _resume(state, pending):
+    """Досылает недостающие части ранее начатого поста (тот же текст, та же цитата)."""
+    culture = CULTURE_ORDER[pending["culture_index"]]
+    print(f"Resuming pending post {pending['quote_id']}, delivered: {sorted(pending['parts'])}")
+    quote = next((q for q in load_quotes(culture) if q["id"] == pending["quote_id"]), None)
+    audio_path = None
+    if quote and "audio" in pending["plan"] and "audio" not in pending["parts"]:
+        audio_path = generate_audio(quote, culture, VOICE_BY_COUNTRY.get(quote.get("country", ""), CULTURES[culture]["voice"]))
+    return _deliver(state, pending, pending["message"], quote, audio_path=audio_path)
 
 
 # --- ТОЧКА ВХОДА ---
 def main():
-    state = load_state()
+    try:
+        state = load_valid_state()
+    except ValueError as e:
+        return state_error(e)
+    if state.get("pending") and not DRY_RUN:
+        return _resume(state, state["pending"])
     index = state["next_culture_index"] % len(CULTURE_ORDER)
     culture = (FORCE_CULTURE if DRY_RUN and FORCE_CULTURE else CULTURE_ORDER[index])
     if culture not in CULTURES:
@@ -564,19 +680,10 @@ def main():
     audio_path = generate_audio(quote, culture, voice)
     video_path = generate_video_card(card_path, audio_path)
 
-    if not send_telegram(message, audio_path=audio_path, card_path=card_path, video_path=video_path, quote=quote):
-        print("Failed to send to Telegram; state not changed.")
-        return 1
-
-    state["posted_ids"].append(quote["id"])
-    state["last_slot"] = slot.quote_slot(state.get("last_slot")) or slot.current_slot()
-    state["next_culture_index"] = (index + 1) % len(CULTURE_ORDER)
-    save_state(state)
-    print("Workflow completed successfully!")
-    return 0
+    pending = {"slot": slot.quote_slot(state.get("last_slot")) or slot.current_slot(), "quote_id": quote["id"],
+               "culture_index": index, "message": message, "plan": None, "parts": {}}
+    return _deliver(state, pending, message, quote, audio_path=audio_path, card_path=card_path, video_path=video_path)
 
 
 if __name__ == "__main__":
     sys.exit(main())
-
-

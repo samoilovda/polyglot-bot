@@ -65,12 +65,17 @@ def report(item_ids, lang, message_id, text_hash):
         print(f"Report to Wordbank failed (ignored): {e}")
 
 
+class WordbankUnavailable(RuntimeError):
+    """Wordbank не ответил ни по одному языку (технический сбой, не «мало слов»)."""
+
+
 def choose_language(state, fetch=fetch_candidates):
     """-> (lang, candidates) | (None, None). Ротация среди языков с ≥ MIN_CANDIDATES кандидатов."""
     if FORCE_WORDS_LANG:
         cands = fetch(FORCE_WORDS_LANG)
         return (FORCE_WORDS_LANG, cands) if len(cands) >= MIN_CANDIDATES else (None, None)
     start = state.get("words_lang_index", 0) % len(LANG_ORDER)
+    failed = 0
     for step in range(len(LANG_ORDER)):
         idx = (start + step) % len(LANG_ORDER)
         lang = LANG_ORDER[idx]
@@ -78,11 +83,14 @@ def choose_language(state, fetch=fetch_candidates):
             cands = fetch(lang)
         except Exception as e:
             print(f"Candidates for {lang} unavailable: {e}")
+            failed += 1
             continue
         if len(cands) >= MIN_CANDIDATES:
             state["_words_chosen_index"] = idx
             return lang, cands
         print(f"{lang}: only {len(cands)} candidates, skipped")
+    if failed == len(LANG_ORDER):
+        raise WordbankUnavailable("Wordbank unreachable for all languages")
     return None, None
 
 
@@ -129,6 +137,8 @@ def validate(data, candidates):
         raise ValueError("missing fields")
     if not MIN_CHARS <= len(text) <= MAX_CHARS:
         raise ValueError(f"text length {len(text)} outside {MIN_CHARS}-{MAX_CHARS}")
+    if re.search(r"[{}]", re.sub(r"\{\{[^{}]*\}\}", "", text)) or re.search(r"[{}]", translation):
+        raise ValueError("unbalanced or stray braces")
     marked = [m.strip() for m in re.findall(r"\{\{(.+?)\}\}", text)]
     if not marked:
         raise ValueError("no marked words")
@@ -138,6 +148,8 @@ def validate(data, candidates):
         cand = by_text.get(w.get("candidate")) if isinstance(w, dict) else None
         if cand is None:
             raise ValueError("word is not a candidate")
+        if not isinstance(w.get("form"), str) or not isinstance(w.get("gloss", ""), str) or re.search(r"[{}]", w.get("gloss", "")):
+            raise ValueError("form and gloss must be plain strings")
         f = norm(w.get("form", ""))
         # suffixes after the braces are allowed (agglutinative Uzbek: {{shahar}}ga)
         if not any(f == norm(m) or f.startswith(norm(m)) for m in marked) or not related(w["form"], cand):
@@ -207,21 +219,30 @@ def run(state, now=None):
         print("WARNING: WORDBANK_URL / WORDBANK_TOKEN not set; words post skipped.")
         return 0
     words_slot = slot.current_slot(now, slot.words_slot_hours())
-    lang, candidates = choose_language(state)
-    chosen_index = state.pop("_words_chosen_index", None)
-    if lang is None:
-        print("Not enough candidates in any language; skipping this slot.")
+
+    def skip_slot():
         if not DRY_RUN:
             state["last_words_slot"] = words_slot
             main.save_state(state)
+
+    try:
+        lang, candidates = choose_language(state)
+    except WordbankUnavailable as e:
+        print(f"{e}; skipping this slot.")
+        main.alert(f"polyglot-bot words: {e}; slot {words_slot} skipped.")
+        skip_slot()
+        return 0
+    chosen_index = state.pop("_words_chosen_index", None)
+    if lang is None:
+        print("Not enough candidates in any language; skipping this slot.")
+        skip_slot()
         return 0
     try:
         lesson = generate_lesson(lang, candidates)
     except RuntimeError as e:
         print(f"{e}; skipping this slot.")
-        if not DRY_RUN:
-            state["last_words_slot"] = words_slot
-            main.save_state(state)
+        main.alert(f"polyglot-bot words: {e}; slot {words_slot} skipped.")
+        skip_slot()
         return 0
     message = format_message(lang, lesson)
     if DRY_RUN:
@@ -231,8 +252,14 @@ def run(state, now=None):
     audio = main.generate_audio(lesson["text"], voice=LANGS[lang]["voice"], filename="words.mp3")
     try:
         mid = send(message, audio)
+    except tg.TelegramUnknown as e:  # мог дойти: повтор задвоил бы пост, поэтому слот закрываем
+        print(f"Words post result unknown: {e}; slot marked done.")
+        main.alert(f"polyglot-bot words: Telegram result unknown ({e}); slot {words_slot} marked done, check the channel.")
+        skip_slot()
+        return 0
     except Exception as e:
         print(f"Failed to send words post: {e}; state not changed.")
+        main.alert(f"polyglot-bot words: failed to send ({e}); will retry next run.")
         return 1
     report([u["candidate"]["id"] for u in lesson["used"]], lang, mid, hashlib.sha256(lesson["text"].encode()).hexdigest())
     state["last_words_slot"] = words_slot
