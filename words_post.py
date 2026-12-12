@@ -14,6 +14,7 @@ import requests
 import llm
 import main
 import slot
+import tg
 
 WORDBANK_URL = os.environ.get("WORDBANK_URL", "").rstrip("/")
 WORDBANK_TOKEN = os.environ.get("WORDBANK_TOKEN")
@@ -185,18 +186,13 @@ def format_message(lang, lesson):
 # --- Telegram ---
 def send(message, audio_path=None):
     """-> message_id отправленного текстового сообщения. Бросает исключение при неудаче."""
-    base = f"https://api.telegram.org/bot{TG_BOT_TOKEN}"
-    r = requests.post(f"{base}/sendMessage", timeout=60, json={
+    sent = tg.call(TG_BOT_TOKEN, "sendMessage", json={
         "chat_id": WORDS_TG_CHAT_ID, "text": message, "parse_mode": "HTML", "disable_web_page_preview": True})
-    r.raise_for_status()
-    body = r.json()
-    if not body.get("ok"):
-        raise RuntimeError(f"Telegram error: {body}")
-    mid = body["result"]["message_id"]
+    mid = sent["message_id"]
     if audio_path and os.path.exists(audio_path):
         try:
             with open(audio_path, "rb") as f:
-                requests.post(f"{base}/sendVoice", timeout=60, data={"chat_id": WORDS_TG_CHAT_ID, "reply_to_message_id": mid}, files={"voice": f}).raise_for_status()
+                tg.call(TG_BOT_TOKEN, "sendVoice", data={"chat_id": WORDS_TG_CHAT_ID, "reply_to_message_id": mid}, files={"voice": f})
         except Exception as e:  # звук необязателен
             print(f"Words audio send failed (ignored): {e}")
     return mid

@@ -11,6 +11,7 @@ import requests
 import card
 import llm
 import slot
+import tg
 
 # --- КОНФИГУРАЦИЯ ---
 TG_BOT_TOKEN = os.environ.get("TG_BOT_TOKEN")
@@ -399,15 +400,8 @@ def format_message(quote, culture, lesson):
 # --- ОТПРАВКА ---
 def send_telegram(message, audio_path=None, card_path=None, video_path=None, quote=None):
     """Отправляет пост. Возвращает True только если сообщение реально доставлено."""
-    base = f"https://api.telegram.org/bot{TG_BOT_TOKEN}"
-
     def call(method, **kwargs):
-        response = requests.post(f"{base}/{method}", timeout=60, **kwargs)
-        response.raise_for_status()
-        result = response.json()
-        if not result.get("ok"):
-            raise RuntimeError(f"Telegram error: {result}")
-        return result["result"]
+        return tg.call(TG_BOT_TOKEN, method, **kwargs)
 
     has_video = bool(video_path and os.path.exists(video_path))
     has_audio = bool(audio_path and os.path.exists(audio_path))
@@ -490,7 +484,7 @@ def send_telegram(message, audio_path=None, card_path=None, video_path=None, quo
                 if fits_caption:
                     sent_root = call(
                         "sendPhoto",
-                        data={"chat_id": TG_CHAT_ID, "caption": message, "parse_mode": "HTML"},
+                        data={"chat_id": TG_CHAT_ID, "caption": caption_msg, "parse_mode": "HTML"},
                         files={"photo": photo_file},
                     )
                     print("Telegram photo with caption sent.")
