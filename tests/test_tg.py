@@ -71,3 +71,27 @@ def test_unknown_only_when_request_may_have_arrived(monkeypatch, exc, unknown):
     with pytest.raises(tg.TelegramError) as e:
         tg.call(TOKEN, "sendMessage", json={})
     assert isinstance(e.value, tg.TelegramUnknown) is unknown
+
+
+@pytest.mark.parametrize("status, body, unknown", [
+    (500, {"ok": False, "description": "Internal Server Error"}, True),
+    (502, None, True),
+    (504, None, True),
+    (200, None, True),
+    (200, {"ok": True}, True),
+    (400, {"ok": False, "description": "Bad Request"}, False),
+    (429, {"ok": False, "description": "Too Many Requests"}, False),
+])
+def test_server_side_failures_are_unknown(monkeypatch, status, body, unknown):
+    class R:
+        status_code = status
+
+        def json(self):
+            if body is None:
+                raise ValueError("not json")
+            return body
+
+    monkeypatch.setattr(tg.requests, "post", lambda url, **k: R())
+    with pytest.raises(tg.TelegramError) as e:
+        tg.call(TOKEN, "sendMessage", json={})
+    assert isinstance(e.value, tg.TelegramUnknown) is unknown and e.value.status == status

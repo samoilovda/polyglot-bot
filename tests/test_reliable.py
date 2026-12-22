@@ -157,7 +157,7 @@ def test_requests_exception_becomes_unknown_but_http_error_does_not(monkeypatch)
         tg.call("T", "sendMessage")
 
     class R:
-        status_code = 500
+        status_code = 400
 
         def json(self):
             return {"ok": False}
