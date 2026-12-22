@@ -259,7 +259,8 @@ def test_words_technical_failures_alert_but_not_enough_words_does_not(alerts, mo
         raise requests.ConnectionError("x")
 
     monkeypatch.setattr(wp.requests, "get", down)
-    assert wp.run({}) == 0 and len(alerts) == 1  # Wordbank недоступен
+    state = {}
+    assert [wp.run(state), wp.run(state), wp.run(state)] == [0, 0, 0] and len(alerts) == 1  # Wordbank недоступен
     alerts.clear()
     monkeypatch.setattr(wp, "choose_language", lambda state: (None, None))
     assert wp.run({}) == 0 and not alerts  # мало слов — тихий пропуск
@@ -552,3 +553,57 @@ def test_one_english_text_under_every_flag_is_rejected():
 def test_latin_text_for_arabic_or_russian_is_rejected(over):
     with pytest.raises(ValueError):
         main.parse_lesson(lesson(**over), QUOTE, "en_gb")
+
+
+# ---- 10. технический сбой слов не стоит дня ----
+def test_words_wordbank_blip_is_retried_next_run(alerts, monkeypatch, tmp_path):
+    cands_path = _words_env(monkeypatch, tmp_path)
+    from test_words_post import CANDS
+
+    def down(state):
+        raise wp.WordbankUnavailable("timeout")
+
+    monkeypatch.setattr(wp, "choose_language", down)
+    assert wp.run(main.load_valid_state()) == 0
+    assert "last_words_slot" not in json.loads(cands_path.read_text()) and not alerts
+    monkeypatch.setattr(wp, "choose_language", lambda state: ("es", CANDS))
+    sender = Sender()
+    monkeypatch.setattr(tg, "call", sender)
+    assert wp.run(main.load_valid_state()) == 0 and sender.methods == ["sendMessage"]
+    assert "words_failures" not in json.loads(cands_path.read_text())
+
+
+def test_words_llm_outage_is_retried_then_alerts(alerts, monkeypatch, tmp_path):
+    path = _words_env(monkeypatch, tmp_path)
+
+    def outage(*a, **k):
+        raise llm.LlmError("all providers unavailable")
+
+    monkeypatch.setattr(llm, "complete_json_chain", outage)
+    for _ in range(2):
+        assert wp.run(main.load_valid_state()) == 0
+    assert "last_words_slot" not in json.loads(path.read_text()) and not alerts
+    assert wp.run(main.load_valid_state()) == 0
+    assert json.loads(path.read_text())["last_words_slot"] and len(alerts) == 1
+
+
+def test_partial_wordbank_failure_with_few_words_is_technical():
+    def fetch(lang):
+        if lang == "es":
+            raise requests.ConnectionError("x")
+        return []
+
+    with pytest.raises(wp.WordbankUnavailable):
+        wp.choose_language({}, fetch=fetch)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda d: d["words"][0].update(candidate=["casa"]), lambda d: d.update(translation="п" * 1801),
+    lambda d: d["words"][0].update(gloss="g" * 121),
+])
+def test_words_bad_types_and_lengths_are_value_errors(mutate):
+    from test_words_post import CANDS, good
+    data = good()
+    mutate(data)
+    with pytest.raises(ValueError):
+        wp.validate(data, CANDS)
