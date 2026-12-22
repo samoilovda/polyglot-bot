@@ -31,6 +31,9 @@ STATE_PATH = slot.STATE_PATH
 MIN_WORDS = 5
 CAPTION_LIMIT = 1024  # лимит подписи к аудио в Telegram
 MESSAGE_LIMIT = 4096  # лимит обычного сообщения в Telegram
+MAX_REFUSALS = 3  # столько отказов на досылке части — и неполный пост закрывается с тревогой
+# Длины полей ответа модели: вместе с шапкой пост укладывается в MESSAGE_LIMIT
+FIELD_LIMITS = {"meaning_en": 200, "context_en": 250, "bridge_en": 250, "text": 500, "word": 50, "ipa": 80}
 
 # Порядок ротации культур (= ключи языков)
 # "uz" снят с ротации 13.12 (решение владельца); цитаты и настройки оставлены
@@ -141,7 +144,7 @@ def validate_state(state):
         if (not isinstance(pending, dict) or not isinstance(pending.get("quote_id"), str) or not _valid_slot(pending.get("slot"))
                 or isinstance(pidx, bool) or not isinstance(pidx, int) or not 0 <= pidx < len(CULTURE_ORDER)
                 or not isinstance(pending.get("parts"), dict) or not isinstance(pending.get("message"), str)
-                or not isinstance(pending.get("plan"), list)):
+                or not isinstance(pending.get("plan"), list) or type(pending.get("attempts", 0)) is not int):
             raise ValueError("pending record is malformed")
 
 
@@ -245,6 +248,12 @@ def _text_field(value, name, required=True):
     return value
 
 
+def _bounded(value, name, limit_key):
+    if len(value) > FIELD_LIMITS[limit_key]:
+        raise ValueError(f"{name} is longer than {FIELD_LIMITS[limit_key]} characters")
+    return value
+
+
 def _braces_balanced(text):
     return not re.search(r"[{}]", re.sub(r"\{\{[^{}]*\}\}", "", text))
 
@@ -258,6 +267,8 @@ def parse_lesson(data, quote, culture):
         raise ValueError("missing meaning_en")
     context_en = _plain(_text_field(data.get("context_en") or data.get("context"), "context_en", required=False))
     bridge_en = _plain(_text_field(data.get("bridge_en") or data.get("bridge"), "bridge_en", required=False))
+    for name, value in (("meaning_en", meaning), ("context_en", context_en), ("bridge_en", bridge_en)):
+        _bounded(value, name, name)
     languages = data.get("languages") or {}
     if not isinstance(languages, dict):
         raise ValueError("languages must be an object")
@@ -277,7 +288,10 @@ def parse_lesson(data, quote, culture):
         word = _text_field(item.get("word", ""), f"word for {key}")
         if key == culture and re.sub(r"\{+|\}+", "", text).strip() != quote["text"].strip():
             text = quote["text"]  # модель исказила оригинал — берём как есть, без выделения
-        result[key] = {"word": _plain(word), "ipa": ipa, "text": text}
+        if key != culture:  # оригинал берётся из корпуса, его длину проверяют тесты корпуса
+            _bounded(text, f"text for {key}", "text")
+        result[key] = {"word": _bounded(_plain(word), f"word for {key}", "word"),
+                       "ipa": _bounded(ipa, f"ipa for {key}", "ipa"), "text": text}
     if not result[culture]["word"]:
         raise ValueError("missing word for original language")
     return {
@@ -498,6 +512,15 @@ def format_message(quote, culture, lesson):
 UNKNOWN = "unknown"  # исход отправки неизвестен: запрос мог дойти до Telegram
 
 
+def _text_body(message):
+    """Поля sendMessage в пределах MESSAGE_LIMIT. HTML по сырой строке не режем: разорванный тег Telegram отклоняет."""
+    fitted = compact_for_caption(message, MESSAGE_LIMIT)
+    if visible_length(fitted) <= MESSAGE_LIMIT:
+        return {"text": fitted, "parse_mode": "HTML"}
+    plain = html.unescape(re.sub(r"<[^>]+>", "", message))
+    return {"text": plain.encode("utf-16-le")[: MESSAGE_LIMIT * 2].decode("utf-16-le", "ignore")}
+
+
 def _plan(has_video, has_card, has_audio, fits_caption):
     """Части поста по порядку: video/photo/text/audio. По ним продолжаем после частичной отправки."""
     if has_video:
@@ -551,9 +574,10 @@ def send_telegram(message, audio_path=None, card_path=None, video_path=None, quo
                 res = call("sendPhoto", data=data, files={"photo": f})
             print("Telegram photo sent.")
         elif name == "text":
-            body = {"chat_id": TG_CHAT_ID, "text": message[:MESSAGE_LIMIT], "parse_mode": "HTML"}
+            body = {"chat_id": TG_CHAT_ID, **_text_body(message)}
             if root:
-                body["reply_to_message_id"] = root
+                # начало поста могли удалить из канала — тогда шлём без ответа, а не получаем отказ навсегда
+                body.update(reply_to_message_id=root, allow_sending_without_reply=True)
             res = call("sendMessage", json=body)
             print("Telegram text message sent.")
         else:
@@ -566,7 +590,7 @@ def send_telegram(message, audio_path=None, card_path=None, video_path=None, quo
                 if performer:
                     data["performer"] = performer
             if root:
-                data["reply_to_message_id"] = root
+                data.update(reply_to_message_id=root, allow_sending_without_reply="true")
             method, field = ("sendVoice", "voice") if SEND_AS_VOICE else ("sendAudio", "audio")
             with open(audio_path, "rb") as f:
                 res = call(method, data=data, files={field: f})
@@ -593,6 +617,10 @@ def send_telegram(message, audio_path=None, card_path=None, video_path=None, quo
             print(f"Telegram {'Audio ' if optional else ''}Error: {e}")
             if optional:
                 continue
+            if parts and isinstance(e, tg.TelegramError) and e.status == 400:  # отклоняется само содержимое
+                pending["attempts"] = pending.get("attempts", 0) + 1
+                if save:
+                    save()
             return False
         parts[name] = mid
         if save:
@@ -602,13 +630,13 @@ def send_telegram(message, audio_path=None, card_path=None, video_path=None, quo
     return True
 
 
-def _commit(state, pending, unknown=False):
+def _commit(state, pending, delivered=True):
     """Слот закрыт: цитата учтена, ротация сдвинута, pending снят — одной атомарной записью."""
     state.setdefault("posted_ids", []).append(pending["quote_id"])
     state["last_slot"] = pending["slot"]
     state["next_culture_index"] = (pending["culture_index"] + 1) % len(CULTURE_ORDER)
     state.pop("pending", None)
-    if not unknown:
+    if delivered:
         state["last_success_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     save_state(state)
 
@@ -622,8 +650,13 @@ def _deliver(state, pending, message, quote, **files):
     if result == UNKNOWN:
         alert(f"polyglot-bot: Telegram result unknown for quote {pending['quote_id']} (slot {pending['slot']}); "
               "slot marked done, not retried. Check the channel for a missing or duplicated post.")
-        _commit(state, pending, unknown=True)
+        _commit(state, pending, delivered=False)
         return 0
+    if not result and pending.get("attempts", 0) >= MAX_REFUSALS:
+        alert(f"polyglot-bot: Telegram refused the rest of the post {pending['quote_id']} (slot {pending['slot']}) "
+              f"{MAX_REFUSALS} times; the post stays incomplete, slot closed.")
+        _commit(state, pending, delivered=False)
+        return 1
     if not result:
         print("Failed to send to Telegram; state not changed." if not pending["parts"] else
               "Failed to send to Telegram; delivered parts are saved, the rest is retried next run.")

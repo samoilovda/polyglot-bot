@@ -335,3 +335,82 @@ def test_words_validator_rejects_null_and_bad_braces():
         mutate(data)
         with pytest.raises(ValueError):
             wp.validate(data, CANDS)
+
+
+# ---- 6. вечный отказ на второй части не останавливает канал ----
+def refused():
+    return tg.TelegramError("sendMessage: HTTP 400 Bad Request", 400)
+
+
+def test_permanent_refusal_of_second_part_closes_post_after_three_tries(cfg, files, alerts, monkeypatch, tmp_path):
+    pending = {"slot": NOW_SLOT, "quote_id": "ru-x-1", "culture_index": 4, "message": LONG,
+               "plan": ["video", "text"], "parts": {"video": 100}}
+    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 4, "posted_ids": [], "pending": pending})
+    monkeypatch.setattr(main, "DRY_RUN", False)
+    monkeypatch.setattr(tg, "call", Sender(fail={0: refused(), 1: refused(), 2: refused()}))
+    assert [main.main(), main.main()] == [1, 1]
+    assert json.loads(path.read_text())["pending"]["attempts"] == 2 and not alerts
+    assert main.main() == 1
+    st = json.loads(path.read_text())
+    assert "pending" not in st and st["posted_ids"] == ["ru-x-1"] and st["last_slot"] == NOW_SLOT
+    assert st["next_culture_index"] == 0 and "last_success_at" not in st and len(alerts) == 1
+
+
+@pytest.mark.parametrize("error", [
+    tg.TelegramError("sendMessage: ConnectTimeout (not sent)"), tg.TelegramError("sendMessage: HTTP 429", 429),
+])
+def test_temporary_refusals_do_not_count(cfg, monkeypatch, tmp_path, error):
+    pending = {"slot": NOW_SLOT, "quote_id": "ru-x-1", "culture_index": 4, "message": "m",
+               "plan": ["video", "text"], "parts": {"video": 100}}
+    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 4, "posted_ids": [], "pending": pending})
+    monkeypatch.setattr(main, "DRY_RUN", False)
+    monkeypatch.setattr(tg, "call", Sender(fail={n: error for n in range(5)}))
+    for _ in range(5):
+        assert main.main() == 1
+    assert json.loads(path.read_text())["pending"]["parts"] == {"video": 100}
+
+
+@pytest.mark.parametrize("message", [
+    "<blockquote>" + "a" * 100 + "</blockquote>\n<i>" + "b" * 5000 + "</i>",
+    "<b>" + "x &amp; " * 2000 + "</b>",
+])
+def test_long_text_is_never_cut_inside_a_tag(cfg, monkeypatch, message):
+    sender = Sender()
+    monkeypatch.setattr(tg, "call", sender)
+    assert main.send_telegram(message) is True
+    body = sender.calls[0][1]["json"]
+    assert main.visible_length(body["text"]) <= main.MESSAGE_LIMIT
+    if body.get("parse_mode"):
+        assert body["text"].count("<") == body["text"].count(">") and body["text"].count("<i>") == body["text"].count("</i>")
+    else:
+        assert "<" not in body["text"]
+
+
+def test_reply_survives_a_deleted_root(cfg, files, monkeypatch):
+    sender = Sender()
+    monkeypatch.setattr(tg, "call", sender)
+    assert main.send_telegram(LONG, video_path=files["v.mp4"]) is True
+    assert sender.calls[1][1]["json"]["allow_sending_without_reply"] is True
+
+
+@pytest.mark.parametrize("over", [{"ru__text": "щ" * 501}, {"es__word": "w" * 51}, {"es__ipa": "i" * 81}])
+def test_lesson_field_lengths_are_limited(over):
+    with pytest.raises(ValueError):
+        main.parse_lesson(lesson(**over), QUOTE, "en_gb")
+
+
+@pytest.mark.parametrize("field", ["meaning_en", "context_en", "bridge_en"])
+def test_lesson_meta_lengths_are_limited(field):
+    with pytest.raises(ValueError):
+        main.parse_lesson({**lesson(), field: "c" * 251}, QUOTE, "ru")
+
+
+def test_longest_allowed_lesson_fits_one_message():
+    quotes = [(c, q) for c in main.CULTURE_ORDER for q in main.load_quotes(c)]
+    culture, quote = max(quotes, key=lambda cq: sum(len(str(cq[1].get(k, ""))) for k in ("text", "author", "author_en", "source")))
+    lim = main.FIELD_LIMITS
+    full = {k: {"word": "w" * lim["word"], "ipa": "i" * lim["ipa"], "text": "t" * lim["text"]} for k in main.CULTURE_ORDER}
+    full[culture]["text"] = quote["text"]
+    message = main.format_message(quote, culture, {"meaning_en": "m" * lim["meaning_en"], "context_en": "c" * lim["context_en"],
+                                                   "bridge_en": "b" * lim["bridge_en"], "languages": full})
+    assert main.visible_length(message) <= main.MESSAGE_LIMIT
