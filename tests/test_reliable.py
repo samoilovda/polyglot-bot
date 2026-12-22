@@ -295,8 +295,12 @@ def test_scheduled_quotes_have_priority_over_words(monkeypatch):
 QUOTE = {"id": "ru-1", "text": "раз два три четыре пять", "author_en": "A"}
 
 
+TEXTS = {"ar": "نص {{w}}", "ru": "текст {{w}}"}
+
+
 def lesson(**over):
-    data = {"meaning_en": "m", "languages": {k: {"word": "w", "ipa": "/w/", "text": "t {{w}}"} for k in main.CULTURE_ORDER}}
+    data = {"meaning_en": "m", "languages": {
+        k: {"word": "w", "ipa": "/w/", "text": TEXTS.get(k, f"{k} {{{{w}}}}")} for k in main.CULTURE_ORDER}}
     for key, val in over.items():
         lang, field = key.split("__")
         data["languages"][lang][field] = val
@@ -533,3 +537,18 @@ def test_wrong_structure_falls_back_for_words_too(monkeypatch):
     calls = _two_providers(monkeypatch, {}, good())
     assert len(wp.generate_lesson("es", CANDS)["used"]) == 6
     assert calls == ["a", "a", "a", "b"]
+
+
+# ---- 9. перевод на своём языке ----
+def test_one_english_text_under_every_flag_is_rejected():
+    data = lesson()
+    for key, item in data["languages"].items():
+        item["text"] = "Knowledge is {{power}}."
+    with pytest.raises(ValueError):
+        main.parse_lesson(data, QUOTE, "ru")
+
+
+@pytest.mark.parametrize("over", [{"ar__text": "Knowledge is {{power}}."}, {"ru__text": "Knowledge is {{power}}."}])
+def test_latin_text_for_arabic_or_russian_is_rejected(over):
+    with pytest.raises(ValueError):
+        main.parse_lesson(lesson(**over), QUOTE, "en_gb")

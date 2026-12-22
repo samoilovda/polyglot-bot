@@ -267,6 +267,26 @@ def _bounded(value, name, limit_key):
     return value
 
 
+# Переводы, которые обязаны быть в своей письменности: (первая, последняя) буквы блока Unicode
+SCRIPTS = {"ar": ("\u0600", "\u06ff"), "ru": ("\u0400", "\u04ff")}
+
+
+def _check_translations(languages, original):
+    """Модель не должна класть один и тот же (английский) текст под все флаги."""
+    seen = {}
+    for key, item in languages.items():
+        plain = re.sub(r"[{}]+", "", item["text"]).strip().casefold()
+        if plain in seen:
+            raise ValueError(f"same text for {seen[plain]} and {key}")
+        seen[plain] = key
+        if key == original or key not in SCRIPTS:
+            continue
+        first, last = SCRIPTS[key]
+        letters = [c for c in plain if c.isalpha()]
+        if not letters or sum(first <= c <= last for c in letters) < len(letters) / 2:
+            raise ValueError(f"text for {key} is not in its script")
+
+
 def _braces_balanced(text):
     return not re.search(r"[{}]", re.sub(r"\{\{[^{}]*\}\}", "", text))
 
@@ -307,6 +327,7 @@ def parse_lesson(data, quote, culture):
                        "ipa": _bounded(ipa, f"ipa for {key}", "ipa"), "text": text}
     if not result[culture]["word"]:
         raise ValueError("missing word for original language")
+    _check_translations(result, culture)
     return {
         "meaning_en": meaning,
         "context_en": context_en,

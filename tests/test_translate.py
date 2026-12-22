@@ -19,7 +19,9 @@ class FakeResponse:
 
 
 def _lesson_json(culture="ru", original=None):
-    langs = {k: {"word": f"w-{k}", "ipa": f"/i-{k}/", "text": f"t {{{{w-{k}}}}} x"} for k in main.CULTURE_ORDER}
+    samples = {"ar": "نص {{كلمة}} هنا", "ru": "это {{слово}} здесь"}
+    langs = {k: {"word": f"w-{k}", "ipa": f"/i-{k}/", "text": samples.get(k, f"t {{{{w-{k}}}}} x")}
+             for k in main.CULTURE_ORDER}
     langs[culture]["text"] = original or "raz dva {{tri}} chetyre pyat"
     return {"meaning_en": "three", "languages": langs}
 
