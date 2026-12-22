@@ -503,3 +503,33 @@ def test_words_killed_during_send_is_not_resent(cfg, alerts, monkeypatch, tmp_pa
     assert wp.run(main.load_valid_state()) == 0
     st = json.loads(path.read_text())
     assert not sender.calls and "words_sending" not in st and st["last_words_slot"] and alerts
+
+
+# ---- 8. ответ не той структуры переводит на резервную модель ----
+def _two_providers(monkeypatch, first, second):
+    calls = []
+
+    def provider(name, answer):
+        class P:
+            def complete_json(self, prompt, **kwargs):
+                calls.append(self.name)
+                return answer
+
+        P.name = name
+        return P()
+
+    monkeypatch.setattr(llm, "get_chain", lambda: [provider("a", first), provider("b", second)])
+    return calls
+
+
+def test_wrong_structure_falls_back_to_second_provider(monkeypatch):
+    calls = _two_providers(monkeypatch, {}, lesson())
+    assert main.translate_quote(QUOTE, "ru")["meaning_en"] == "m"
+    assert calls == ["a", "a", "a", "b"]
+
+
+def test_wrong_structure_falls_back_for_words_too(monkeypatch):
+    from test_words_post import CANDS, good
+    calls = _two_providers(monkeypatch, {}, good())
+    assert len(wp.generate_lesson("es", CANDS)["used"]) == 6
+    assert calls == ["a", "a", "a", "b"]

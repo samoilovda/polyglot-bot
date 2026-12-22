@@ -218,8 +218,12 @@ def get_chain():
     return [PROVIDERS[n]() for n in names]
 
 
-def complete_json_chain(prompt, temperature=0.3, timeout=None, chain=None):
-    """Пробует провайдеров по порядку. Auth/Quota — сразу к следующему; BadOutput — до 2 повторов."""
+def complete_json_chain(prompt, temperature=0.3, timeout=None, chain=None, validate=None):
+    """Пробует провайдеров по порядку. Auth/Quota — сразу к следующему; BadOutput — до 2 повторов.
+
+    validate(data) бросает исключение, если JSON не той структуры: это тоже BadOutput.
+    Все отказы из-за BadOutput — наружу выходит LlmBadOutput.
+    """
     failures = []
     for provider in chain or get_chain():
         kwargs = {"temperature": temperature}
@@ -230,6 +234,11 @@ def complete_json_chain(prompt, temperature=0.3, timeout=None, chain=None):
             started = time.monotonic()
             try:
                 data = provider.complete_json(prompt, **kwargs)
+                if validate:
+                    try:
+                        validate(data)
+                    except Exception as e:
+                        raise LlmBadOutput(f"invalid structure: {e}") from e
                 print(f"LLM provider {provider.name}: ok in {time.monotonic() - started:.1f}s")
                 return data
             except LlmBadOutput as e:
@@ -245,4 +254,6 @@ def complete_json_chain(prompt, temperature=0.3, timeout=None, chain=None):
     reasons = "; ".join(f"{n}: {type(e).__name__} ({e})" for n, e in failures)
     if failures and all(isinstance(e, (LlmAuthError, LlmQuotaError)) for _, e in failures):
         raise LlmError(f"all providers unavailable (auth/quota): {reasons}")
+    if failures and all(isinstance(e, LlmBadOutput) for _, e in failures):
+        raise LlmBadOutput(f"all providers failed: {reasons}")
     raise LlmError(f"all providers failed: {reasons}")

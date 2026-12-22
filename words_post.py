@@ -171,7 +171,8 @@ def generate_lesson(lang, candidates, retries=2):
     last = None
     for attempt in range(retries + 1):
         try:
-            data = llm.complete_json_chain(build_prompt(lang, candidates), temperature=0.4)
+            data = llm.complete_json_chain(build_prompt(lang, candidates), temperature=0.4,
+                                           validate=lambda d: validate(d, candidates))
             return validate(data, candidates)
         except (ValueError, llm.LlmError) as e:
             last = e

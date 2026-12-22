@@ -321,7 +321,8 @@ def translate_quote(quote, culture, retries=2):
     last_error = None
     for attempt in range(retries + 1):
         try:
-            data = llm.complete_json_chain(prompt, temperature=0.3)
+            data = llm.complete_json_chain(prompt, temperature=0.3,
+                                           validate=lambda d: parse_lesson(d, quote, culture))
             return parse_lesson(data, quote, culture)
         except llm.LlmError as e:
             last_error = e
