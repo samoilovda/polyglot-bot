@@ -245,3 +245,17 @@ def test_agglutinative_suffix_after_braces_accepted():
 
 def test_uzbek_apostrophe_variants_are_equal():
     assert wp.norm("do'st") == wp.norm("doʻst") == wp.norm("do‘st") == wp.norm("DO’ST")
+
+
+def test_one_short_mark_does_not_count_as_several_words():
+    cands = [cand(i, w) for i, w in enumerate(["casa", "cama", "campo", "camino"], 1)]
+    data = {"text": "{{ca}} " + "xxx " * 90, "translation": "перевод",
+            "words": [{"candidate": c["text"], "form": c["text"], "gloss": "g"} for c in cands]}
+    with pytest.raises(ValueError):
+        wp.validate(data, cands)
+
+
+def test_repeated_marked_word_is_accepted():
+    d = good()
+    d["text"] += " Mi {{casa}} es tu {{casa}}."
+    assert len(wp.validate(d, CANDS)["used"]) == 6

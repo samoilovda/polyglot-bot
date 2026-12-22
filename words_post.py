@@ -139,25 +139,29 @@ def validate(data, candidates):
         raise ValueError(f"text length {len(text)} outside {MIN_CHARS}-{MAX_CHARS}")
     if re.search(r"[{}]", re.sub(r"\{\{[^{}]*\}\}", "", text)) or re.search(r"[{}]", translation):
         raise ValueError("unbalanced or stray braces")
-    marked = [m.strip() for m in re.findall(r"\{\{(.+?)\}\}", text)]
-    if not marked:
+    # метка вместе с приклеенным суффиксом (агглютинативный узбекский: {{shahar}}ga) -> допустимые формы
+    marks = [{norm(m), norm(m + tail)} for m, tail in re.findall(r"\{\{(.+?)\}\}([\w\u02bb\u02bc\u2018\u2019']*)", text)]
+    if not marks:
         raise ValueError("no marked words")
     by_text = {c["text"]: c for c in candidates}
-    used = {}
+    used, owner = {}, {}  # owner: номер метки -> id кандидата
     for w in words:
         cand = by_text.get(w.get("candidate")) if isinstance(w, dict) else None
         if cand is None:
             raise ValueError("word is not a candidate")
         if not isinstance(w.get("form"), str) or not isinstance(w.get("gloss", ""), str) or re.search(r"[{}]", w.get("gloss", "")):
             raise ValueError("form and gloss must be plain strings")
-        f = norm(w.get("form", ""))
-        # suffixes after the braces are allowed (agglutinative Uzbek: {{shahar}}ga)
-        if not any(f == norm(m) or f.startswith(norm(m)) for m in marked) or not related(w["form"], cand):
+        f = norm(w["form"])
+        free = next((i for i, forms in enumerate(marks) if i not in owner and f in forms), None)
+        if free is None and cand["id"] in used and used[cand["id"]]["form"] == w["form"]:
+            continue
+        if free is None or not related(w["form"], cand):
             raise ValueError(f"form {w.get('form')!r} not marked or unrelated to {cand['text']!r}")
+        owner[free] = cand["id"]
         used[cand["id"]] = {"candidate": cand, "form": w["form"], "gloss": str(w.get("gloss", "")).strip()}
-    for m in marked:  # every marked word must belong to a candidate
-        if not any(norm(u["form"]) == norm(m) or norm(u["form"]).startswith(norm(m)) for u in used.values()):
-            raise ValueError(f"marked word {m!r} is not a candidate")
+    for i, forms in enumerate(marks):  # every marked word must belong to a candidate (repeats are fine)
+        if i not in owner and not any(norm(u["form"]) in forms for u in used.values()):
+            raise ValueError(f"marked word {sorted(forms)[0]!r} is not a candidate")
     if not MIN_USED <= len(used) <= MAX_USED:
         raise ValueError(f"{len(used)} words used, need {MIN_USED}-{MAX_USED}")
     return {"text": text, "translation": translation.strip(), "used": list(used.values())}
