@@ -31,7 +31,8 @@ def run():
         return main.state_error(e)
     check_stale(state)
     quotes_due, words_due = slot.decide(state, "schedule")
-    if quotes_due or state.get("pending"):
+    pending = state.get("pending")
+    if quotes_due or (pending and (pending["parts"] or pending.get("sending"))):
         print(f"quotes due, last={state.get('last_slot')}")
         return main.main()
     if words_due and words_post.WORDS_TG_CHAT_ID:

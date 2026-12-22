@@ -138,13 +138,18 @@ def validate_state(state):
     for key in ("last_success_at", "last_alert_at"):
         if state.get(key) is not None and parse_iso(state[key]) is None:
             raise ValueError(f"{key} is not an ISO time: {state[key]!r}")
+    mark = state.get("words_sending")
+    if mark is not None and not (isinstance(mark, dict) and _valid_slot(mark.get("slot"))
+                                 and type(mark.get("next_lang_index")) is int):
+        raise ValueError("words_sending record is malformed")
     pending = state.get("pending")
     if pending is not None:
         pidx = pending.get("culture_index") if isinstance(pending, dict) else None
         if (not isinstance(pending, dict) or not isinstance(pending.get("quote_id"), str) or not _valid_slot(pending.get("slot"))
                 or isinstance(pidx, bool) or not isinstance(pidx, int) or not 0 <= pidx < len(CULTURE_ORDER)
                 or not isinstance(pending.get("parts"), dict) or not isinstance(pending.get("message"), str)
-                or not isinstance(pending.get("plan"), list) or type(pending.get("attempts", 0)) is not int):
+                or not isinstance(pending.get("plan"), list) or type(pending.get("attempts", 0)) is not int
+                or pending.get("sending") not in (None, "video", "photo", "text", "audio")):
             raise ValueError("pending record is malformed")
 
 
@@ -171,11 +176,19 @@ def state_error(e):
     return 1
 
 
+def state_write_error(e):
+    print(f"ERROR: cannot write state: {e}")
+    alert(f"polyglot-bot: cannot write state, posting stopped until it is fixed. {e}")
+    return 1
+
+
 def save_state(state, path=STATE_PATH):
     tmp = f"{path}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
         f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())  # отметка «отправляю» должна пережить перезагрузку
     os.replace(tmp, path)
 
 
@@ -537,6 +550,8 @@ def send_telegram(message, audio_path=None, card_path=None, video_path=None, quo
 
     pending["parts"] — уже доставленные части {имя: message_id}; после каждой успешной вызывается save(),
     а повторный вызов с тем же pending досылает только недостающее (pending["plan"] фиксирует состав частей).
+    До вызова Telegram save() записывает pending["sending"] = имя части; не записалось — вызова не будет.
+    Отметка снимается, только когда исход известен.
     """
     if pending is None:
         pending = {}
@@ -606,22 +621,28 @@ def send_telegram(message, audio_path=None, card_path=None, video_path=None, quo
         if name == "audio" and not has_audio:
             continue  # при досылке звук не восстановился — он необязателен
         optional = name == "audio" and plan[0] != "audio"
+        pending["sending"] = name
+        if save:
+            save()
         try:
             mid = send_part(name, root)
         except tg.TelegramUnknown as e:
             print(f"Telegram Error: {e}")
             if optional:
+                pending.pop("sending")
                 continue
-            return UNKNOWN
+            return UNKNOWN  # отметка "sending" остаётся: пока слот не закрыт, часть не повторяется
         except Exception as e:
             print(f"Telegram {'Audio ' if optional else ''}Error: {e}")
+            pending.pop("sending")
             if optional:
                 continue
             if parts and isinstance(e, tg.TelegramError) and e.status == 400:  # отклоняется само содержимое
                 pending["attempts"] = pending.get("attempts", 0) + 1
-                if save:
-                    save()
+            if save:
+                save()
             return False
+        pending.pop("sending")
         parts[name] = mid
         if save:
             save()
@@ -646,28 +667,46 @@ def _deliver(state, pending, message, quote, **files):
         state["pending"] = pending
         save_state(state)
 
-    result = send_telegram(message, quote=quote, pending=pending, save=save, **files)
-    if result == UNKNOWN:
-        alert(f"polyglot-bot: Telegram result unknown for quote {pending['quote_id']} (slot {pending['slot']}); "
-              "slot marked done, not retried. Check the channel for a missing or duplicated post.")
-        _commit(state, pending, delivered=False)
-        return 0
-    if not result and pending.get("attempts", 0) >= MAX_REFUSALS:
-        alert(f"polyglot-bot: Telegram refused the rest of the post {pending['quote_id']} (slot {pending['slot']}) "
-              f"{MAX_REFUSALS} times; the post stays incomplete, slot closed.")
-        _commit(state, pending, delivered=False)
-        return 1
-    if not result:
-        print("Failed to send to Telegram; state not changed." if not pending["parts"] else
-              "Failed to send to Telegram; delivered parts are saved, the rest is retried next run.")
-        return 1
-    _commit(state, pending)
+    try:
+        result = send_telegram(message, quote=quote, pending=pending, save=save, **files)
+        if result == UNKNOWN:
+            _close_unknown(state, pending)
+            return 0
+        if not result and pending.get("attempts", 0) >= MAX_REFUSALS:
+            alert(f"polyglot-bot: Telegram refused the rest of the post {pending['quote_id']} (slot {pending['slot']}) "
+                  f"{MAX_REFUSALS} times; the post stays incomplete, slot closed.")
+            _commit(state, pending, delivered=False)
+            return 1
+        if not result:
+            if pending["parts"]:
+                print("Failed to send to Telegram; delivered parts are saved, the rest is retried next run.")
+            else:  # ничего не ушло: следующий запуск начнёт заново
+                state.pop("pending", None)
+                save_state(state)
+                print("Failed to send to Telegram; nothing was posted.")
+            return 1
+        _commit(state, pending)
+    except OSError as e:  # ошибки отправки перехвачены внутри send_telegram: здесь только запись состояния
+        return state_write_error(e)
     print("Workflow completed successfully!")
     return 0
 
 
+def _close_unknown(state, pending):
+    alert(f"polyglot-bot: Telegram result unknown for quote {pending['quote_id']} (slot {pending['slot']}); "
+          "slot marked done, not retried. Check the channel for a missing or duplicated post.")
+    _commit(state, pending, delivered=False)
+
+
 def _resume(state, pending):
     """Досылает недостающие части ранее начатого поста (тот же текст, та же цитата)."""
+    sending = pending.get("sending")
+    if sending and sending not in pending["parts"]:  # прошлый запуск оборвался посреди отправки
+        try:
+            _close_unknown(state, pending)
+        except OSError as e:
+            return state_write_error(e)
+        return 0
     culture = CULTURE_ORDER[pending["culture_index"]]
     print(f"Resuming pending post {pending['quote_id']}, delivered: {sorted(pending['parts'])}")
     quote = next((q for q in load_quotes(culture) if q["id"] == pending["quote_id"]), None)
@@ -683,8 +722,11 @@ def main():
         state = load_valid_state()
     except ValueError as e:
         return state_error(e)
-    if state.get("pending") and not DRY_RUN:
-        return _resume(state, state["pending"])
+    pending = state.get("pending")
+    if pending and not DRY_RUN:
+        if pending["parts"] or pending.get("sending"):
+            return _resume(state, pending)
+        state.pop("pending")  # запись осталась, но ни одна часть не отправлялась
     index = state["next_culture_index"] % len(CULTURE_ORDER)
     culture = (FORCE_CULTURE if DRY_RUN and FORCE_CULTURE else CULTURE_ORDER[index])
     if culture not in CULTURES:

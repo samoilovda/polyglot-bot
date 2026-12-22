@@ -414,3 +414,92 @@ def test_longest_allowed_lesson_fits_one_message():
     message = main.format_message(quote, culture, {"meaning_en": "m" * lim["meaning_en"], "context_en": "c" * lim["context_en"],
                                                    "bridge_en": "b" * lim["bridge_en"], "languages": full})
     assert main.visible_length(message) <= main.MESSAGE_LIMIT
+
+
+# ---- 7. состояние пишется до отправки ----
+def _words_env(monkeypatch, tmp_path):
+    from test_words_post import CANDS, good
+    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 0, "posted_ids": []})
+    for name, value in (("WORDBANK_URL", "https://wb"), ("WORDBANK_TOKEN", "t"), ("WORDS_TG_CHAT_ID", "-1"),
+                        ("DRY_RUN", False), ("FORCE_WORDS_LANG", "")):
+        monkeypatch.setattr(wp, name, value)
+    monkeypatch.setattr(wp, "fetch_candidates", lambda lang, n=6: CANDS)
+    monkeypatch.setattr(wp, "choose_language", lambda state: ("es", CANDS))
+    monkeypatch.setattr(wp, "report", lambda *a: None)
+    monkeypatch.setattr(llm, "complete_json_chain", lambda *a, **k: good())
+    monkeypatch.setattr(main, "generate_audio", lambda *a, **k: None)
+    return path
+
+
+def _full_disk(*a, **k):
+    raise OSError(28, "No space left on device")
+
+
+def test_unwritable_state_means_nothing_is_sent(cfg, files, alerts, monkeypatch, tmp_path):
+    _state_file(monkeypatch, tmp_path, {"next_culture_index": 0, "posted_ids": []})
+    _prep_main(monkeypatch, files)
+    monkeypatch.setattr(main, "save_state", _full_disk)
+    sender = Sender()
+    monkeypatch.setattr(tg, "call", sender)
+    assert [main.main(), main.main(), main.main()] == [1, 1, 1]
+    assert not sender.calls and alerts
+
+
+def test_killed_during_send_is_not_resent(cfg, files, alerts, monkeypatch, tmp_path):
+    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 4, "posted_ids": []})
+    _prep_main(monkeypatch, files)
+    monkeypatch.setattr(tg, "call", Sender(fail={0: SystemExit("killed")}))
+    with pytest.raises(SystemExit):
+        main.main()
+    assert json.loads(path.read_text())["pending"]["sending"] == "video"
+    sender = Sender()
+    monkeypatch.setattr(tg, "call", sender)
+    assert run_scheduled.main.main() == 0
+    st = json.loads(path.read_text())
+    assert not sender.calls and "pending" not in st and len(st["posted_ids"]) == 1 and st["last_slot"] and alerts
+
+
+def test_state_lost_right_after_send_does_not_repeat_the_part(cfg, files, alerts, monkeypatch, tmp_path):
+    _state_file(monkeypatch, tmp_path, {"next_culture_index": 4, "posted_ids": []})
+    _prep_main(monkeypatch, files)
+    sender = Sender()
+    real_save = main.save_state
+
+    def save_until_sent(state):
+        if sender.calls:
+            _full_disk()
+        real_save(state)
+
+    monkeypatch.setattr(main, "save_state", save_until_sent)
+    monkeypatch.setattr(tg, "call", sender)
+    assert [main.main(), main.main(), main.main()] == [1, 1, 1]
+    assert sender.methods == ["sendVideo"]
+
+
+def test_first_part_refused_leaves_no_pending(cfg, files, monkeypatch, tmp_path):
+    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 4, "posted_ids": []})
+    _prep_main(monkeypatch, files)
+    monkeypatch.setattr(tg, "call", Sender(fail={0: refused()}))
+    assert main.main() == 1
+    st = json.loads(path.read_text())
+    assert "pending" not in st and st["posted_ids"] == [] and "last_slot" not in st
+
+
+def test_words_unwritable_state_means_nothing_is_sent(cfg, alerts, monkeypatch, tmp_path):
+    _words_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(main, "save_state", _full_disk)
+    sender = Sender()
+    monkeypatch.setattr(tg, "call", sender)
+    assert wp.run({}) == 1 and not sender.calls and alerts
+
+
+def test_words_killed_during_send_is_not_resent(cfg, alerts, monkeypatch, tmp_path):
+    path = _words_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(tg, "call", Sender(fail={0: SystemExit("killed")}))
+    with pytest.raises(SystemExit):
+        wp.run(main.load_valid_state())
+    sender = Sender()
+    monkeypatch.setattr(tg, "call", sender)
+    assert wp.run(main.load_valid_state()) == 0
+    st = json.loads(path.read_text())
+    assert not sender.calls and "words_sending" not in st and st["last_words_slot"] and alerts

@@ -225,6 +225,17 @@ def run(state, now=None):
             state["last_words_slot"] = words_slot
             main.save_state(state)
 
+    mark = state.get("words_sending")
+    if mark and not DRY_RUN:  # прошлый запуск оборвался посреди отправки: не повторяем
+        main.alert(f"polyglot-bot words: Telegram result unknown for slot {mark['slot']}; "
+                   "marked done, not retried. Check the channel.")
+        state["last_words_slot"] = mark["slot"]
+        state["words_lang_index"] = mark["next_lang_index"]
+        del state["words_sending"]
+        main.save_state(state)
+        if mark["slot"] == words_slot:
+            return 0
+
     try:
         lang, candidates = choose_language(state)
     except WordbankUnavailable as e:
@@ -250,21 +261,32 @@ def run(state, now=None):
         print("Dry run: nothing sent, state unchanged.")
         return 0
     audio = main.generate_audio(lesson["text"], voice=LANGS[lang]["voice"], filename="words.mp3")
+    chosen = chosen_index if chosen_index is not None else LANG_ORDER.index(lang)
+    next_lang_index = (chosen + 1) % len(LANG_ORDER)
+    state["words_sending"] = {"slot": words_slot, "next_lang_index": next_lang_index}
+    try:
+        main.save_state(state)  # не записалось — не отправляем
+    except OSError as e:
+        return main.state_write_error(e)
     try:
         mid = send(message, audio)
     except tg.TelegramUnknown as e:  # мог дойти: повтор задвоил бы пост, поэтому слот закрываем
         print(f"Words post result unknown: {e}; slot marked done.")
         main.alert(f"polyglot-bot words: Telegram result unknown ({e}); slot {words_slot} marked done, check the channel.")
+        del state["words_sending"]
+        state["words_lang_index"] = next_lang_index
         skip_slot()
         return 0
     except Exception as e:
         print(f"Failed to send words post: {e}; state not changed.")
         main.alert(f"polyglot-bot words: failed to send ({e}); will retry next run.")
+        del state["words_sending"]
+        main.save_state(state)
         return 1
     report([u["candidate"]["id"] for u in lesson["used"]], lang, mid, hashlib.sha256(lesson["text"].encode()).hexdigest())
+    del state["words_sending"]
     state["last_words_slot"] = words_slot
-    chosen = chosen_index if chosen_index is not None else LANG_ORDER.index(lang)
-    state["words_lang_index"] = (chosen + 1) % len(LANG_ORDER)
+    state["words_lang_index"] = next_lang_index
     main.save_state(state)
     print("Words post sent.")
     return 0

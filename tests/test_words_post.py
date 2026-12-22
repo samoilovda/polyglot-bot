@@ -222,7 +222,8 @@ def test_report_failure_does_not_fail_post(net, monkeypatch):
 
 def test_telegram_failure_returns_1_and_keeps_state(net, monkeypatch):
     monkeypatch.setattr(wp.requests, "post", lambda url, **k: Resp({"ok": False}))
-    assert wp.run({}, utc(10, 8)) == 1 and not saved
+    assert wp.run({}, utc(10, 8)) == 1
+    assert "last_words_slot" not in saved[-1] and "words_sending" not in saved[-1]  # слот не закрыт, будет повтор
 
 
 def test_not_enough_candidates_skips(net, monkeypatch):
