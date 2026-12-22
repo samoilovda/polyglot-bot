@@ -5,11 +5,18 @@ API = "https://api.telegram.org"
 
 
 class TelegramError(RuntimeError):
-    pass
+    """Известный отказ: пост не опубликован. status — HTTP-код ответа, если ответ был."""
+
+    def __init__(self, message, status=None):
+        super().__init__(message)
+        self.status = status
 
 
 class TelegramUnknown(TelegramError):
-    """Исход неизвестен: запрос мог дойти до Telegram (таймаут, обрыв связи). HTTP-ответы 4xx/5xx — это TelegramError."""
+    """Исход неизвестен: запрос мог дойти до Telegram (таймаут, обрыв связи, HTTP 5xx, нечитаемый ответ).
+
+    Отказ, после которого повтор безопасен, — это 4xx (включая 429): TelegramError.
+    """
 
 
 def call(token, method, timeout=60, **kwargs):
@@ -26,9 +33,14 @@ def call(token, method, timeout=60, **kwargs):
     except ValueError:
         body = {}
     status = getattr(r, "status_code", 200)
-    if status >= 400 or not isinstance(body, dict) or not body.get("ok"):
-        description = body.get("description", "") if isinstance(body, dict) else ""
-        raise TelegramError(f"{method}: HTTP {status} {description}".strip())
+    description = body.get("description", "") if isinstance(body, dict) else ""
+    message = f"{method}: HTTP {status} {description}".strip()
+    if status >= 500:
+        raise TelegramUnknown(message, status)
+    if status < 400 and (not isinstance(body, dict) or "ok" not in body or (body["ok"] and "result" not in body)):
+        raise TelegramUnknown(f"{method}: HTTP {status} unreadable answer", status)
+    if status >= 400 or not body["ok"]:
+        raise TelegramError(message, status)
     return body["result"]
 
 

@@ -1,20 +1,17 @@
-name: Quotes Bot
+name: Quotes Bot (dry run)
 
 on:
-  # Расписание отключено: публикует сервер (run_scheduled.py по systemd-таймеру), иначе посты задвоятся.
+  # Только пробный запуск: публикует сервер (run_scheduled.py по systemd-таймеру). Состояние ротации живёт там же,
+  # поэтому отправка отсюда повторила бы уже вышедший пост.
   workflow_dispatch:
     inputs:
-      dry_run:
-        description: 'Only print, do not post'
-        type: boolean
-        default: false
       words:
         description: 'Run the "Words in context" post instead of a quote'
         type: boolean
         default: false
 
 permissions:
-  contents: write
+  contents: read
 
 concurrency:
   group: quotes-bot
@@ -89,9 +86,7 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'haiku' }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          TG_CHAT_ID: ${{ secrets.TG_CHAT_ID }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          DRY_RUN: 'true'
         run: python main.py
 
       - name: Run words post
@@ -101,19 +96,8 @@ jobs:
           GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           CLAUDE_MODEL: ${{ vars.CLAUDE_MODEL || 'sonnet' }}
           OPENROUTER_API_KEY: ${{ secrets.OPENROUTER_API_KEY }}
-          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
-          WORDS_TG_CHAT_ID: ${{ secrets.WORDS_TG_CHAT_ID }}
           WORDBANK_URL: ${{ secrets.WORDBANK_URL }}
           WORDBANK_TOKEN: ${{ secrets.WORDBANK_TOKEN }}
           WORDS_ALLOW_LLM_IPA: ${{ vars.WORDS_ALLOW_LLM_IPA }}
-          DRY_RUN: ${{ inputs.dry_run }}
+          DRY_RUN: 'true'
         run: python words_post.py
-
-      - name: Commit state
-        if: success() && steps.slot.outputs.due == 'true' && inputs.dry_run != true
-        run: |
-          git config user.name "quotes-bot"
-          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
-          git add data/state.json
-          git diff --cached --quiet || git commit -m "chore: update quote rotation state [skip ci]"
-          git push

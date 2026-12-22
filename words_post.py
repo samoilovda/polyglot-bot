@@ -28,6 +28,8 @@ TRANSLATION_LANG = os.environ.get("WORDS_TRANSLATION_LANG", "ru")
 MIN_CANDIDATES = 4
 MIN_USED, MAX_USED = 4, 6
 MIN_CHARS, MAX_CHARS = 300, 900
+MAX_TRANSLATION, MAX_GLOSS = 1800, 120  # чтобы пост уместился в одно сообщение
+MAX_FAILURES = 3  # столько часовых запусков подряд с техническим сбоем — и слот пропускается с тревогой
 
 # Порядок ротации = ключи языков Wordbank
 LANGS = {
@@ -66,7 +68,11 @@ def report(item_ids, lang, message_id, text_hash):
 
 
 class WordbankUnavailable(RuntimeError):
-    """Wordbank не ответил ни по одному языку (технический сбой, не «мало слов»)."""
+    """Wordbank не ответил по части языков, а по остальным слов не набралось (технический сбой, не «мало слов»)."""
+
+
+class LessonUnavailable(RuntimeError):
+    """Модель не ответила (сеть, квота): повторить стоит следующим запуском."""
 
 
 def choose_language(state, fetch=fetch_candidates):
@@ -89,8 +95,8 @@ def choose_language(state, fetch=fetch_candidates):
             state["_words_chosen_index"] = idx
             return lang, cands
         print(f"{lang}: only {len(cands)} candidates, skipped")
-    if failed == len(LANG_ORDER):
-        raise WordbankUnavailable("Wordbank unreachable for all languages")
+    if failed:
+        raise WordbankUnavailable(f"Wordbank unreachable for {failed} of {len(LANG_ORDER)} languages")
     return None, None
 
 
@@ -135,29 +141,38 @@ def validate(data, candidates):
     text, translation, words = data.get("text"), data.get("translation"), data.get("words")
     if not isinstance(text, str) or not isinstance(translation, str) or not translation.strip() or not isinstance(words, list):
         raise ValueError("missing fields")
+    if len(translation) > MAX_TRANSLATION:
+        raise ValueError(f"translation longer than {MAX_TRANSLATION}")
     if not MIN_CHARS <= len(text) <= MAX_CHARS:
         raise ValueError(f"text length {len(text)} outside {MIN_CHARS}-{MAX_CHARS}")
     if re.search(r"[{}]", re.sub(r"\{\{[^{}]*\}\}", "", text)) or re.search(r"[{}]", translation):
         raise ValueError("unbalanced or stray braces")
-    marked = [m.strip() for m in re.findall(r"\{\{(.+?)\}\}", text)]
-    if not marked:
+    # метка вместе с приклеенным суффиксом (агглютинативный узбекский: {{shahar}}ga) -> допустимые формы
+    marks = [{norm(m), norm(m + tail)} for m, tail in re.findall(r"\{\{(.+?)\}\}([\w\u02bb\u02bc\u2018\u2019']*)", text)]
+    if not marks:
         raise ValueError("no marked words")
     by_text = {c["text"]: c for c in candidates}
-    used = {}
+    used, owner = {}, {}  # owner: номер метки -> id кандидата
     for w in words:
-        cand = by_text.get(w.get("candidate")) if isinstance(w, dict) else None
+        name = w.get("candidate") if isinstance(w, dict) else None
+        cand = by_text.get(name) if isinstance(name, str) else None
         if cand is None:
             raise ValueError("word is not a candidate")
         if not isinstance(w.get("form"), str) or not isinstance(w.get("gloss", ""), str) or re.search(r"[{}]", w.get("gloss", "")):
             raise ValueError("form and gloss must be plain strings")
-        f = norm(w.get("form", ""))
-        # suffixes after the braces are allowed (agglutinative Uzbek: {{shahar}}ga)
-        if not any(f == norm(m) or f.startswith(norm(m)) for m in marked) or not related(w["form"], cand):
+        if len(w.get("gloss", "")) > MAX_GLOSS:
+            raise ValueError(f"gloss longer than {MAX_GLOSS}")
+        f = norm(w["form"])
+        free = next((i for i, forms in enumerate(marks) if i not in owner and f in forms), None)
+        if free is None and cand["id"] in used and used[cand["id"]]["form"] == w["form"]:
+            continue
+        if free is None or not related(w["form"], cand):
             raise ValueError(f"form {w.get('form')!r} not marked or unrelated to {cand['text']!r}")
+        owner[free] = cand["id"]
         used[cand["id"]] = {"candidate": cand, "form": w["form"], "gloss": str(w.get("gloss", "")).strip()}
-    for m in marked:  # every marked word must belong to a candidate
-        if not any(norm(u["form"]) == norm(m) or norm(u["form"]).startswith(norm(m)) for u in used.values()):
-            raise ValueError(f"marked word {m!r} is not a candidate")
+    for i, forms in enumerate(marks):  # every marked word must belong to a candidate (repeats are fine)
+        if i not in owner and not any(norm(u["form"]) in forms for u in used.values()):
+            raise ValueError(f"marked word {sorted(forms)[0]!r} is not a candidate")
     if not MIN_USED <= len(used) <= MAX_USED:
         raise ValueError(f"{len(used)} words used, need {MIN_USED}-{MAX_USED}")
     return {"text": text, "translation": translation.strip(), "used": list(used.values())}
@@ -167,13 +182,16 @@ def generate_lesson(lang, candidates, retries=2):
     last = None
     for attempt in range(retries + 1):
         try:
-            data = llm.complete_json_chain(build_prompt(lang, candidates), temperature=0.4)
+            data = llm.complete_json_chain(build_prompt(lang, candidates), temperature=0.4,
+                                           validate=lambda d: validate(d, candidates))
             return validate(data, candidates)
         except (ValueError, llm.LlmError) as e:
             last = e
             print(f"Words lesson attempt {attempt + 1} failed: {e}")
-            if isinstance(e, llm.LlmError):
+            if isinstance(e, llm.LlmBadOutput):
                 break
+            if isinstance(e, llm.LlmError):
+                raise LessonUnavailable(f"lesson generation failed: {e}") from e
     raise RuntimeError(f"lesson generation failed: {last}")
 
 
@@ -225,13 +243,37 @@ def run(state, now=None):
             state["last_words_slot"] = words_slot
             main.save_state(state)
 
-    try:
-        lang, candidates = choose_language(state)
-    except WordbankUnavailable as e:
+    mark = state.get("words_sending")
+    if mark and not DRY_RUN:  # прошлый запуск оборвался посреди отправки: не повторяем
+        main.alert(f"polyglot-bot words: Telegram result unknown for slot {mark['slot']}; "
+                   "marked done, not retried. Check the channel.")
+        state["last_words_slot"] = mark["slot"]
+        state["words_lang_index"] = mark["next_lang_index"]
+        del state["words_sending"]
+        main.save_state(state)
+        if mark["slot"] == words_slot:
+            return 0
+
+    def technical_failure(e):
+        """Короткий обрыв не должен стоить дня: слот остаётся открытым MAX_FAILURES запусков."""
+        seen = state.get("words_failures")
+        count = seen["count"] + 1 if isinstance(seen, dict) and seen.get("slot") == words_slot else 1
+        if count < MAX_FAILURES:
+            print(f"{e}; attempt {count} of {MAX_FAILURES}, will retry next run.")
+            if not DRY_RUN:
+                state["words_failures"] = {"slot": words_slot, "count": count}
+                main.save_state(state)
+            return 0
         print(f"{e}; skipping this slot.")
-        main.alert(f"polyglot-bot words: {e}; slot {words_slot} skipped.")
+        main.alert(f"polyglot-bot words: {e}; slot {words_slot} skipped after {count} attempts.")
+        state.pop("words_failures", None)
         skip_slot()
         return 0
+
+    try:
+        lang, candidates = choose_language(state)
+    except Exception as e:  # WordbankUnavailable, а при FORCE_WORDS_LANG — сама ошибка запроса
+        return technical_failure(e)
     chosen_index = state.pop("_words_chosen_index", None)
     if lang is None:
         print("Not enough candidates in any language; skipping this slot.")
@@ -239,6 +281,8 @@ def run(state, now=None):
         return 0
     try:
         lesson = generate_lesson(lang, candidates)
+    except LessonUnavailable as e:
+        return technical_failure(e)
     except RuntimeError as e:
         print(f"{e}; skipping this slot.")
         main.alert(f"polyglot-bot words: {e}; slot {words_slot} skipped.")
@@ -250,21 +294,33 @@ def run(state, now=None):
         print("Dry run: nothing sent, state unchanged.")
         return 0
     audio = main.generate_audio(lesson["text"], voice=LANGS[lang]["voice"], filename="words.mp3")
+    chosen = chosen_index if chosen_index is not None else LANG_ORDER.index(lang)
+    next_lang_index = (chosen + 1) % len(LANG_ORDER)
+    state.pop("words_failures", None)
+    state["words_sending"] = {"slot": words_slot, "next_lang_index": next_lang_index}
+    try:
+        main.save_state(state)  # не записалось — не отправляем
+    except OSError as e:
+        return main.state_write_error(e)
     try:
         mid = send(message, audio)
     except tg.TelegramUnknown as e:  # мог дойти: повтор задвоил бы пост, поэтому слот закрываем
         print(f"Words post result unknown: {e}; slot marked done.")
         main.alert(f"polyglot-bot words: Telegram result unknown ({e}); slot {words_slot} marked done, check the channel.")
+        del state["words_sending"]
+        state["words_lang_index"] = next_lang_index
         skip_slot()
         return 0
     except Exception as e:
         print(f"Failed to send words post: {e}; state not changed.")
         main.alert(f"polyglot-bot words: failed to send ({e}); will retry next run.")
+        del state["words_sending"]
+        main.save_state(state)
         return 1
     report([u["candidate"]["id"] for u in lesson["used"]], lang, mid, hashlib.sha256(lesson["text"].encode()).hexdigest())
+    del state["words_sending"]
     state["last_words_slot"] = words_slot
-    chosen = chosen_index if chosen_index is not None else LANG_ORDER.index(lang)
-    state["words_lang_index"] = (chosen + 1) % len(LANG_ORDER)
+    state["words_lang_index"] = next_lang_index
     main.save_state(state)
     print("Words post sent.")
     return 0

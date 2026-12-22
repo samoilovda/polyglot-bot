@@ -222,7 +222,8 @@ def test_report_failure_does_not_fail_post(net, monkeypatch):
 
 def test_telegram_failure_returns_1_and_keeps_state(net, monkeypatch):
     monkeypatch.setattr(wp.requests, "post", lambda url, **k: Resp({"ok": False}))
-    assert wp.run({}, utc(10, 8)) == 1 and not saved
+    assert wp.run({}, utc(10, 8)) == 1
+    assert "last_words_slot" not in saved[-1] and "words_sending" not in saved[-1]  # слот не закрыт, будет повтор
 
 
 def test_not_enough_candidates_skips(net, monkeypatch):
@@ -244,3 +245,17 @@ def test_agglutinative_suffix_after_braces_accepted():
 
 def test_uzbek_apostrophe_variants_are_equal():
     assert wp.norm("do'st") == wp.norm("doʻst") == wp.norm("do‘st") == wp.norm("DO’ST")
+
+
+def test_one_short_mark_does_not_count_as_several_words():
+    cands = [cand(i, w) for i, w in enumerate(["casa", "cama", "campo", "camino"], 1)]
+    data = {"text": "{{ca}} " + "xxx " * 90, "translation": "перевод",
+            "words": [{"candidate": c["text"], "form": c["text"], "gloss": "g"} for c in cands]}
+    with pytest.raises(ValueError):
+        wp.validate(data, cands)
+
+
+def test_repeated_marked_word_is_accepted():
+    d = good()
+    d["text"] += " Mi {{casa}} es tu {{casa}}."
+    assert len(wp.validate(d, CANDS)["used"]) == 6

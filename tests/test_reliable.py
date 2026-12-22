@@ -157,7 +157,7 @@ def test_requests_exception_becomes_unknown_but_http_error_does_not(monkeypatch)
         tg.call("T", "sendMessage")
 
     class R:
-        status_code = 500
+        status_code = 400
 
         def json(self):
             return {"ok": False}
@@ -259,7 +259,8 @@ def test_words_technical_failures_alert_but_not_enough_words_does_not(alerts, mo
         raise requests.ConnectionError("x")
 
     monkeypatch.setattr(wp.requests, "get", down)
-    assert wp.run({}) == 0 and len(alerts) == 1  # Wordbank недоступен
+    state = {}
+    assert [wp.run(state), wp.run(state), wp.run(state)] == [0, 0, 0] and len(alerts) == 1  # Wordbank недоступен
     alerts.clear()
     monkeypatch.setattr(wp, "choose_language", lambda state: (None, None))
     assert wp.run({}) == 0 and not alerts  # мало слов — тихий пропуск
@@ -295,8 +296,12 @@ def test_scheduled_quotes_have_priority_over_words(monkeypatch):
 QUOTE = {"id": "ru-1", "text": "раз два три четыре пять", "author_en": "A"}
 
 
+TEXTS = {"ar": "نص {{w}}", "ru": "текст {{w}}"}
+
+
 def lesson(**over):
-    data = {"meaning_en": "m", "languages": {k: {"word": "w", "ipa": "/w/", "text": "t {{w}}"} for k in main.CULTURE_ORDER}}
+    data = {"meaning_en": "m", "languages": {
+        k: {"word": "w", "ipa": "/w/", "text": TEXTS.get(k, f"{k} {{{{w}}}}")} for k in main.CULTURE_ORDER}}
     for key, val in over.items():
         lang, field = key.split("__")
         data["languages"][lang][field] = val
@@ -335,3 +340,270 @@ def test_words_validator_rejects_null_and_bad_braces():
         mutate(data)
         with pytest.raises(ValueError):
             wp.validate(data, CANDS)
+
+
+# ---- 6. вечный отказ на второй части не останавливает канал ----
+def refused():
+    return tg.TelegramError("sendMessage: HTTP 400 Bad Request", 400)
+
+
+def test_permanent_refusal_of_second_part_closes_post_after_three_tries(cfg, files, alerts, monkeypatch, tmp_path):
+    pending = {"slot": NOW_SLOT, "quote_id": "ru-x-1", "culture_index": 4, "message": LONG,
+               "plan": ["video", "text"], "parts": {"video": 100}}
+    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 4, "posted_ids": [], "pending": pending})
+    monkeypatch.setattr(main, "DRY_RUN", False)
+    monkeypatch.setattr(tg, "call", Sender(fail={0: refused(), 1: refused(), 2: refused()}))
+    assert [main.main(), main.main()] == [1, 1]
+    assert json.loads(path.read_text())["pending"]["attempts"] == 2 and not alerts
+    assert main.main() == 1
+    st = json.loads(path.read_text())
+    assert "pending" not in st and st["posted_ids"] == ["ru-x-1"] and st["last_slot"] == NOW_SLOT
+    assert st["next_culture_index"] == 0 and "last_success_at" not in st and len(alerts) == 1
+
+
+@pytest.mark.parametrize("error", [
+    tg.TelegramError("sendMessage: ConnectTimeout (not sent)"), tg.TelegramError("sendMessage: HTTP 429", 429),
+])
+def test_temporary_refusals_do_not_count(cfg, monkeypatch, tmp_path, error):
+    pending = {"slot": NOW_SLOT, "quote_id": "ru-x-1", "culture_index": 4, "message": "m",
+               "plan": ["video", "text"], "parts": {"video": 100}}
+    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 4, "posted_ids": [], "pending": pending})
+    monkeypatch.setattr(main, "DRY_RUN", False)
+    monkeypatch.setattr(tg, "call", Sender(fail={n: error for n in range(5)}))
+    for _ in range(5):
+        assert main.main() == 1
+    assert json.loads(path.read_text())["pending"]["parts"] == {"video": 100}
+
+
+@pytest.mark.parametrize("message", [
+    "<blockquote>" + "a" * 100 + "</blockquote>\n<i>" + "b" * 5000 + "</i>",
+    "<b>" + "x &amp; " * 2000 + "</b>",
+])
+def test_long_text_is_never_cut_inside_a_tag(cfg, monkeypatch, message):
+    sender = Sender()
+    monkeypatch.setattr(tg, "call", sender)
+    assert main.send_telegram(message) is True
+    body = sender.calls[0][1]["json"]
+    assert main.visible_length(body["text"]) <= main.MESSAGE_LIMIT
+    if body.get("parse_mode"):
+        assert body["text"].count("<") == body["text"].count(">") and body["text"].count("<i>") == body["text"].count("</i>")
+    else:
+        assert "<" not in body["text"]
+
+
+def test_reply_survives_a_deleted_root(cfg, files, monkeypatch):
+    sender = Sender()
+    monkeypatch.setattr(tg, "call", sender)
+    assert main.send_telegram(LONG, video_path=files["v.mp4"]) is True
+    assert sender.calls[1][1]["json"]["allow_sending_without_reply"] is True
+
+
+@pytest.mark.parametrize("over", [{"ru__text": "щ" * 501}, {"es__word": "w" * 51}, {"es__ipa": "i" * 81}])
+def test_lesson_field_lengths_are_limited(over):
+    with pytest.raises(ValueError):
+        main.parse_lesson(lesson(**over), QUOTE, "en_gb")
+
+
+@pytest.mark.parametrize("field", ["meaning_en", "context_en", "bridge_en"])
+def test_lesson_meta_lengths_are_limited(field):
+    with pytest.raises(ValueError):
+        main.parse_lesson({**lesson(), field: "c" * 251}, QUOTE, "ru")
+
+
+def test_longest_allowed_lesson_fits_one_message():
+    quotes = [(c, q) for c in main.CULTURE_ORDER for q in main.load_quotes(c)]
+    culture, quote = max(quotes, key=lambda cq: sum(len(str(cq[1].get(k, ""))) for k in ("text", "author", "author_en", "source")))
+    lim = main.FIELD_LIMITS
+    full = {k: {"word": "w" * lim["word"], "ipa": "i" * lim["ipa"], "text": "t" * lim["text"]} for k in main.CULTURE_ORDER}
+    full[culture]["text"] = quote["text"]
+    message = main.format_message(quote, culture, {"meaning_en": "m" * lim["meaning_en"], "context_en": "c" * lim["context_en"],
+                                                   "bridge_en": "b" * lim["bridge_en"], "languages": full})
+    assert main.visible_length(message) <= main.MESSAGE_LIMIT
+
+
+# ---- 7. состояние пишется до отправки ----
+def _words_env(monkeypatch, tmp_path):
+    from test_words_post import CANDS, good
+    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 0, "posted_ids": []})
+    for name, value in (("WORDBANK_URL", "https://wb"), ("WORDBANK_TOKEN", "t"), ("WORDS_TG_CHAT_ID", "-1"),
+                        ("DRY_RUN", False), ("FORCE_WORDS_LANG", "")):
+        monkeypatch.setattr(wp, name, value)
+    monkeypatch.setattr(wp, "fetch_candidates", lambda lang, n=6: CANDS)
+    monkeypatch.setattr(wp, "choose_language", lambda state: ("es", CANDS))
+    monkeypatch.setattr(wp, "report", lambda *a: None)
+    monkeypatch.setattr(llm, "complete_json_chain", lambda *a, **k: good())
+    monkeypatch.setattr(main, "generate_audio", lambda *a, **k: None)
+    return path
+
+
+def _full_disk(*a, **k):
+    raise OSError(28, "No space left on device")
+
+
+def test_unwritable_state_means_nothing_is_sent(cfg, files, alerts, monkeypatch, tmp_path):
+    _state_file(monkeypatch, tmp_path, {"next_culture_index": 0, "posted_ids": []})
+    _prep_main(monkeypatch, files)
+    monkeypatch.setattr(main, "save_state", _full_disk)
+    sender = Sender()
+    monkeypatch.setattr(tg, "call", sender)
+    assert [main.main(), main.main(), main.main()] == [1, 1, 1]
+    assert not sender.calls and alerts
+
+
+def test_killed_during_send_is_not_resent(cfg, files, alerts, monkeypatch, tmp_path):
+    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 4, "posted_ids": []})
+    _prep_main(monkeypatch, files)
+    monkeypatch.setattr(tg, "call", Sender(fail={0: SystemExit("killed")}))
+    with pytest.raises(SystemExit):
+        main.main()
+    assert json.loads(path.read_text())["pending"]["sending"] == "video"
+    sender = Sender()
+    monkeypatch.setattr(tg, "call", sender)
+    assert run_scheduled.main.main() == 0
+    st = json.loads(path.read_text())
+    assert not sender.calls and "pending" not in st and len(st["posted_ids"]) == 1 and st["last_slot"] and alerts
+
+
+def test_state_lost_right_after_send_does_not_repeat_the_part(cfg, files, alerts, monkeypatch, tmp_path):
+    _state_file(monkeypatch, tmp_path, {"next_culture_index": 4, "posted_ids": []})
+    _prep_main(monkeypatch, files)
+    sender = Sender()
+    real_save = main.save_state
+
+    def save_until_sent(state):
+        if sender.calls:
+            _full_disk()
+        real_save(state)
+
+    monkeypatch.setattr(main, "save_state", save_until_sent)
+    monkeypatch.setattr(tg, "call", sender)
+    assert [main.main(), main.main(), main.main()] == [1, 1, 1]
+    assert sender.methods == ["sendVideo"]
+
+
+def test_first_part_refused_leaves_no_pending(cfg, files, monkeypatch, tmp_path):
+    path = _state_file(monkeypatch, tmp_path, {"next_culture_index": 4, "posted_ids": []})
+    _prep_main(monkeypatch, files)
+    monkeypatch.setattr(tg, "call", Sender(fail={0: refused()}))
+    assert main.main() == 1
+    st = json.loads(path.read_text())
+    assert "pending" not in st and st["posted_ids"] == [] and "last_slot" not in st
+
+
+def test_words_unwritable_state_means_nothing_is_sent(cfg, alerts, monkeypatch, tmp_path):
+    _words_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(main, "save_state", _full_disk)
+    sender = Sender()
+    monkeypatch.setattr(tg, "call", sender)
+    assert wp.run({}) == 1 and not sender.calls and alerts
+
+
+def test_words_killed_during_send_is_not_resent(cfg, alerts, monkeypatch, tmp_path):
+    path = _words_env(monkeypatch, tmp_path)
+    monkeypatch.setattr(tg, "call", Sender(fail={0: SystemExit("killed")}))
+    with pytest.raises(SystemExit):
+        wp.run(main.load_valid_state())
+    sender = Sender()
+    monkeypatch.setattr(tg, "call", sender)
+    assert wp.run(main.load_valid_state()) == 0
+    st = json.loads(path.read_text())
+    assert not sender.calls and "words_sending" not in st and st["last_words_slot"] and alerts
+
+
+# ---- 8. ответ не той структуры переводит на резервную модель ----
+def _two_providers(monkeypatch, first, second):
+    calls = []
+
+    def provider(name, answer):
+        class P:
+            def complete_json(self, prompt, **kwargs):
+                calls.append(self.name)
+                return answer
+
+        P.name = name
+        return P()
+
+    monkeypatch.setattr(llm, "get_chain", lambda: [provider("a", first), provider("b", second)])
+    return calls
+
+
+def test_wrong_structure_falls_back_to_second_provider(monkeypatch):
+    calls = _two_providers(monkeypatch, {}, lesson())
+    assert main.translate_quote(QUOTE, "ru")["meaning_en"] == "m"
+    assert calls == ["a", "a", "a", "b"]
+
+
+def test_wrong_structure_falls_back_for_words_too(monkeypatch):
+    from test_words_post import CANDS, good
+    calls = _two_providers(monkeypatch, {}, good())
+    assert len(wp.generate_lesson("es", CANDS)["used"]) == 6
+    assert calls == ["a", "a", "a", "b"]
+
+
+# ---- 9. перевод на своём языке ----
+def test_one_english_text_under_every_flag_is_rejected():
+    data = lesson()
+    for key, item in data["languages"].items():
+        item["text"] = "Knowledge is {{power}}."
+    with pytest.raises(ValueError):
+        main.parse_lesson(data, QUOTE, "ru")
+
+
+@pytest.mark.parametrize("over", [{"ar__text": "Knowledge is {{power}}."}, {"ru__text": "Knowledge is {{power}}."}])
+def test_latin_text_for_arabic_or_russian_is_rejected(over):
+    with pytest.raises(ValueError):
+        main.parse_lesson(lesson(**over), QUOTE, "en_gb")
+
+
+# ---- 10. технический сбой слов не стоит дня ----
+def test_words_wordbank_blip_is_retried_next_run(alerts, monkeypatch, tmp_path):
+    cands_path = _words_env(monkeypatch, tmp_path)
+    from test_words_post import CANDS
+
+    def down(state):
+        raise wp.WordbankUnavailable("timeout")
+
+    monkeypatch.setattr(wp, "choose_language", down)
+    assert wp.run(main.load_valid_state()) == 0
+    assert "last_words_slot" not in json.loads(cands_path.read_text()) and not alerts
+    monkeypatch.setattr(wp, "choose_language", lambda state: ("es", CANDS))
+    sender = Sender()
+    monkeypatch.setattr(tg, "call", sender)
+    assert wp.run(main.load_valid_state()) == 0 and sender.methods == ["sendMessage"]
+    assert "words_failures" not in json.loads(cands_path.read_text())
+
+
+def test_words_llm_outage_is_retried_then_alerts(alerts, monkeypatch, tmp_path):
+    path = _words_env(monkeypatch, tmp_path)
+
+    def outage(*a, **k):
+        raise llm.LlmError("all providers unavailable")
+
+    monkeypatch.setattr(llm, "complete_json_chain", outage)
+    for _ in range(2):
+        assert wp.run(main.load_valid_state()) == 0
+    assert "last_words_slot" not in json.loads(path.read_text()) and not alerts
+    assert wp.run(main.load_valid_state()) == 0
+    assert json.loads(path.read_text())["last_words_slot"] and len(alerts) == 1
+
+
+def test_partial_wordbank_failure_with_few_words_is_technical():
+    def fetch(lang):
+        if lang == "es":
+            raise requests.ConnectionError("x")
+        return []
+
+    with pytest.raises(wp.WordbankUnavailable):
+        wp.choose_language({}, fetch=fetch)
+
+
+@pytest.mark.parametrize("mutate", [
+    lambda d: d["words"][0].update(candidate=["casa"]), lambda d: d.update(translation="п" * 1801),
+    lambda d: d["words"][0].update(gloss="g" * 121),
+])
+def test_words_bad_types_and_lengths_are_value_errors(mutate):
+    from test_words_post import CANDS, good
+    data = good()
+    mutate(data)
+    with pytest.raises(ValueError):
+        wp.validate(data, CANDS)

@@ -31,6 +31,9 @@ STATE_PATH = slot.STATE_PATH
 MIN_WORDS = 5
 CAPTION_LIMIT = 1024  # лимит подписи к аудио в Telegram
 MESSAGE_LIMIT = 4096  # лимит обычного сообщения в Telegram
+MAX_REFUSALS = 3  # столько отказов на досылке части — и неполный пост закрывается с тревогой
+# Длины полей ответа модели: вместе с шапкой пост укладывается в MESSAGE_LIMIT
+FIELD_LIMITS = {"meaning_en": 200, "context_en": 250, "bridge_en": 250, "text": 500, "word": 50, "ipa": 80}
 
 # Порядок ротации культур (= ключи языков)
 # "uz" снят с ротации 13.12 (решение владельца); цитаты и настройки оставлены
@@ -135,13 +138,18 @@ def validate_state(state):
     for key in ("last_success_at", "last_alert_at"):
         if state.get(key) is not None and parse_iso(state[key]) is None:
             raise ValueError(f"{key} is not an ISO time: {state[key]!r}")
+    mark = state.get("words_sending")
+    if mark is not None and not (isinstance(mark, dict) and _valid_slot(mark.get("slot"))
+                                 and type(mark.get("next_lang_index")) is int):
+        raise ValueError("words_sending record is malformed")
     pending = state.get("pending")
     if pending is not None:
         pidx = pending.get("culture_index") if isinstance(pending, dict) else None
         if (not isinstance(pending, dict) or not isinstance(pending.get("quote_id"), str) or not _valid_slot(pending.get("slot"))
                 or isinstance(pidx, bool) or not isinstance(pidx, int) or not 0 <= pidx < len(CULTURE_ORDER)
                 or not isinstance(pending.get("parts"), dict) or not isinstance(pending.get("message"), str)
-                or not isinstance(pending.get("plan"), list)):
+                or not isinstance(pending.get("plan"), list) or type(pending.get("attempts", 0)) is not int
+                or pending.get("sending") not in (None, "video", "photo", "text", "audio")):
             raise ValueError("pending record is malformed")
 
 
@@ -168,11 +176,19 @@ def state_error(e):
     return 1
 
 
+def state_write_error(e):
+    print(f"ERROR: cannot write state: {e}")
+    alert(f"polyglot-bot: cannot write state, posting stopped until it is fixed. {e}")
+    return 1
+
+
 def save_state(state, path=STATE_PATH):
     tmp = f"{path}.tmp"
     with open(tmp, "w", encoding="utf-8") as f:
         json.dump(state, f, ensure_ascii=False, indent=2)
         f.write("\n")
+        f.flush()
+        os.fsync(f.fileno())  # отметка «отправляю» должна пережить перезагрузку
     os.replace(tmp, path)
 
 
@@ -245,6 +261,32 @@ def _text_field(value, name, required=True):
     return value
 
 
+def _bounded(value, name, limit_key):
+    if len(value) > FIELD_LIMITS[limit_key]:
+        raise ValueError(f"{name} is longer than {FIELD_LIMITS[limit_key]} characters")
+    return value
+
+
+# Переводы, которые обязаны быть в своей письменности: (первая, последняя) буквы блока Unicode
+SCRIPTS = {"ar": ("\u0600", "\u06ff"), "ru": ("\u0400", "\u04ff")}
+
+
+def _check_translations(languages, original):
+    """Модель не должна класть один и тот же (английский) текст под все флаги."""
+    seen = {}
+    for key, item in languages.items():
+        plain = re.sub(r"[{}]+", "", item["text"]).strip().casefold()
+        if plain in seen:
+            raise ValueError(f"same text for {seen[plain]} and {key}")
+        seen[plain] = key
+        if key == original or key not in SCRIPTS:
+            continue
+        first, last = SCRIPTS[key]
+        letters = [c for c in plain if c.isalpha()]
+        if not letters or sum(first <= c <= last for c in letters) < len(letters) / 2:
+            raise ValueError(f"text for {key} is not in its script")
+
+
 def _braces_balanced(text):
     return not re.search(r"[{}]", re.sub(r"\{\{[^{}]*\}\}", "", text))
 
@@ -258,6 +300,8 @@ def parse_lesson(data, quote, culture):
         raise ValueError("missing meaning_en")
     context_en = _plain(_text_field(data.get("context_en") or data.get("context"), "context_en", required=False))
     bridge_en = _plain(_text_field(data.get("bridge_en") or data.get("bridge"), "bridge_en", required=False))
+    for name, value in (("meaning_en", meaning), ("context_en", context_en), ("bridge_en", bridge_en)):
+        _bounded(value, name, name)
     languages = data.get("languages") or {}
     if not isinstance(languages, dict):
         raise ValueError("languages must be an object")
@@ -277,9 +321,13 @@ def parse_lesson(data, quote, culture):
         word = _text_field(item.get("word", ""), f"word for {key}")
         if key == culture and re.sub(r"\{+|\}+", "", text).strip() != quote["text"].strip():
             text = quote["text"]  # модель исказила оригинал — берём как есть, без выделения
-        result[key] = {"word": _plain(word), "ipa": ipa, "text": text}
+        if key != culture:  # оригинал берётся из корпуса, его длину проверяют тесты корпуса
+            _bounded(text, f"text for {key}", "text")
+        result[key] = {"word": _bounded(_plain(word), f"word for {key}", "word"),
+                       "ipa": _bounded(ipa, f"ipa for {key}", "ipa"), "text": text}
     if not result[culture]["word"]:
         raise ValueError("missing word for original language")
+    _check_translations(result, culture)
     return {
         "meaning_en": meaning,
         "context_en": context_en,
@@ -294,7 +342,8 @@ def translate_quote(quote, culture, retries=2):
     last_error = None
     for attempt in range(retries + 1):
         try:
-            data = llm.complete_json_chain(prompt, temperature=0.3)
+            data = llm.complete_json_chain(prompt, temperature=0.3,
+                                           validate=lambda d: parse_lesson(d, quote, culture))
             return parse_lesson(data, quote, culture)
         except llm.LlmError as e:
             last_error = e
@@ -424,7 +473,7 @@ def compact_for_caption(message, limit=CAPTION_LIMIT):
 # --- ФОРМАТ СООБЩЕНИЯ ---
 def rtl(text):
     """Оборачивает в RLM-маркеры, чтобы арабский не «ломал» соседние строки."""
-    return f"‏{text}‏"
+    return f"\u200f{text}\u200f"
 
 
 def make_bold(escaped_text):
@@ -498,6 +547,15 @@ def format_message(quote, culture, lesson):
 UNKNOWN = "unknown"  # исход отправки неизвестен: запрос мог дойти до Telegram
 
 
+def _text_body(message):
+    """Поля sendMessage в пределах MESSAGE_LIMIT. HTML по сырой строке не режем: разорванный тег Telegram отклоняет."""
+    fitted = compact_for_caption(message, MESSAGE_LIMIT)
+    if visible_length(fitted) <= MESSAGE_LIMIT:
+        return {"text": fitted, "parse_mode": "HTML"}
+    plain = html.unescape(re.sub(r"<[^>]+>", "", message))
+    return {"text": plain.encode("utf-16-le")[: MESSAGE_LIMIT * 2].decode("utf-16-le", "ignore")}
+
+
 def _plan(has_video, has_card, has_audio, fits_caption):
     """Части поста по порядку: video/photo/text/audio. По ним продолжаем после частичной отправки."""
     if has_video:
@@ -514,6 +572,8 @@ def send_telegram(message, audio_path=None, card_path=None, video_path=None, quo
 
     pending["parts"] — уже доставленные части {имя: message_id}; после каждой успешной вызывается save(),
     а повторный вызов с тем же pending досылает только недостающее (pending["plan"] фиксирует состав частей).
+    До вызова Telegram save() записывает pending["sending"] = имя части; не записалось — вызова не будет.
+    Отметка снимается, только когда исход известен.
     """
     if pending is None:
         pending = {}
@@ -551,9 +611,10 @@ def send_telegram(message, audio_path=None, card_path=None, video_path=None, quo
                 res = call("sendPhoto", data=data, files={"photo": f})
             print("Telegram photo sent.")
         elif name == "text":
-            body = {"chat_id": TG_CHAT_ID, "text": message[:MESSAGE_LIMIT], "parse_mode": "HTML"}
+            body = {"chat_id": TG_CHAT_ID, **_text_body(message)}
             if root:
-                body["reply_to_message_id"] = root
+                # начало поста могли удалить из канала — тогда шлём без ответа, а не получаем отказ навсегда
+                body.update(reply_to_message_id=root, allow_sending_without_reply=True)
             res = call("sendMessage", json=body)
             print("Telegram text message sent.")
         else:
@@ -566,7 +627,7 @@ def send_telegram(message, audio_path=None, card_path=None, video_path=None, quo
                 if performer:
                     data["performer"] = performer
             if root:
-                data["reply_to_message_id"] = root
+                data.update(reply_to_message_id=root, allow_sending_without_reply="true")
             method, field = ("sendVoice", "voice") if SEND_AS_VOICE else ("sendAudio", "audio")
             with open(audio_path, "rb") as f:
                 res = call(method, data=data, files={field: f})
@@ -582,18 +643,28 @@ def send_telegram(message, audio_path=None, card_path=None, video_path=None, quo
         if name == "audio" and not has_audio:
             continue  # при досылке звук не восстановился — он необязателен
         optional = name == "audio" and plan[0] != "audio"
+        pending["sending"] = name
+        if save:
+            save()
         try:
             mid = send_part(name, root)
         except tg.TelegramUnknown as e:
             print(f"Telegram Error: {e}")
             if optional:
+                pending.pop("sending")
                 continue
-            return UNKNOWN
+            return UNKNOWN  # отметка "sending" остаётся: пока слот не закрыт, часть не повторяется
         except Exception as e:
             print(f"Telegram {'Audio ' if optional else ''}Error: {e}")
+            pending.pop("sending")
             if optional:
                 continue
+            if parts and isinstance(e, tg.TelegramError) and e.status == 400:  # отклоняется само содержимое
+                pending["attempts"] = pending.get("attempts", 0) + 1
+            if save:
+                save()
             return False
+        pending.pop("sending")
         parts[name] = mid
         if save:
             save()
@@ -602,13 +673,13 @@ def send_telegram(message, audio_path=None, card_path=None, video_path=None, quo
     return True
 
 
-def _commit(state, pending, unknown=False):
+def _commit(state, pending, delivered=True):
     """Слот закрыт: цитата учтена, ротация сдвинута, pending снят — одной атомарной записью."""
     state.setdefault("posted_ids", []).append(pending["quote_id"])
     state["last_slot"] = pending["slot"]
     state["next_culture_index"] = (pending["culture_index"] + 1) % len(CULTURE_ORDER)
     state.pop("pending", None)
-    if not unknown:
+    if delivered:
         state["last_success_at"] = datetime.now(timezone.utc).isoformat(timespec="seconds")
     save_state(state)
 
@@ -618,23 +689,46 @@ def _deliver(state, pending, message, quote, **files):
         state["pending"] = pending
         save_state(state)
 
-    result = send_telegram(message, quote=quote, pending=pending, save=save, **files)
-    if result == UNKNOWN:
-        alert(f"polyglot-bot: Telegram result unknown for quote {pending['quote_id']} (slot {pending['slot']}); "
-              "slot marked done, not retried. Check the channel for a missing or duplicated post.")
-        _commit(state, pending, unknown=True)
-        return 0
-    if not result:
-        print("Failed to send to Telegram; state not changed." if not pending["parts"] else
-              "Failed to send to Telegram; delivered parts are saved, the rest is retried next run.")
-        return 1
-    _commit(state, pending)
+    try:
+        result = send_telegram(message, quote=quote, pending=pending, save=save, **files)
+        if result == UNKNOWN:
+            _close_unknown(state, pending)
+            return 0
+        if not result and pending.get("attempts", 0) >= MAX_REFUSALS:
+            alert(f"polyglot-bot: Telegram refused the rest of the post {pending['quote_id']} (slot {pending['slot']}) "
+                  f"{MAX_REFUSALS} times; the post stays incomplete, slot closed.")
+            _commit(state, pending, delivered=False)
+            return 1
+        if not result:
+            if pending["parts"]:
+                print("Failed to send to Telegram; delivered parts are saved, the rest is retried next run.")
+            else:  # ничего не ушло: следующий запуск начнёт заново
+                state.pop("pending", None)
+                save_state(state)
+                print("Failed to send to Telegram; nothing was posted.")
+            return 1
+        _commit(state, pending)
+    except OSError as e:  # ошибки отправки перехвачены внутри send_telegram: здесь только запись состояния
+        return state_write_error(e)
     print("Workflow completed successfully!")
     return 0
 
 
+def _close_unknown(state, pending):
+    alert(f"polyglot-bot: Telegram result unknown for quote {pending['quote_id']} (slot {pending['slot']}); "
+          "slot marked done, not retried. Check the channel for a missing or duplicated post.")
+    _commit(state, pending, delivered=False)
+
+
 def _resume(state, pending):
     """Досылает недостающие части ранее начатого поста (тот же текст, та же цитата)."""
+    sending = pending.get("sending")
+    if sending and sending not in pending["parts"]:  # прошлый запуск оборвался посреди отправки
+        try:
+            _close_unknown(state, pending)
+        except OSError as e:
+            return state_write_error(e)
+        return 0
     culture = CULTURE_ORDER[pending["culture_index"]]
     print(f"Resuming pending post {pending['quote_id']}, delivered: {sorted(pending['parts'])}")
     quote = next((q for q in load_quotes(culture) if q["id"] == pending["quote_id"]), None)
@@ -650,8 +744,11 @@ def main():
         state = load_valid_state()
     except ValueError as e:
         return state_error(e)
-    if state.get("pending") and not DRY_RUN:
-        return _resume(state, state["pending"])
+    pending = state.get("pending")
+    if pending and not DRY_RUN:
+        if pending["parts"] or pending.get("sending"):
+            return _resume(state, pending)
+        state.pop("pending")  # запись осталась, но ни одна часть не отправлялась
     index = state["next_culture_index"] % len(CULTURE_ORDER)
     culture = (FORCE_CULTURE if DRY_RUN and FORCE_CULTURE else CULTURE_ORDER[index])
     if culture not in CULTURES:
