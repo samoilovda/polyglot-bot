@@ -473,7 +473,7 @@ def compact_for_caption(message, limit=CAPTION_LIMIT):
 # --- ФОРМАТ СООБЩЕНИЯ ---
 def rtl(text):
     """Оборачивает в RLM-маркеры, чтобы арабский не «ломал» соседние строки."""
-    return f"‏{text}‏"
+    return f"\u200f{text}\u200f"
 
 
 def make_bold(escaped_text):
