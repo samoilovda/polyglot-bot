@@ -259,3 +259,28 @@ def test_repeated_marked_word_is_accepted():
     d = good()
     d["text"] += " Mi {{casa}} es tu {{casa}}."
     assert len(wp.validate(d, CANDS)["used"]) == 6
+
+
+# ---- 29-31.12: «Why don't we...?» три дня останавливала все уроки ----
+@pytest.mark.parametrize("saved_text, form", [
+    ("Why don't we...?", "Why don't we"), ("Why don't we...?", "Why don’t we"), ("How about…?", "How about"),
+    ("I'd rather...", "I'd rather"), ("¿Qué tal...?", "Qué tal"), ("Why don't we...?", "Why don't we...?"),
+])
+def test_punctuation_around_a_saved_phrase_is_ignored(saved_text, form):
+    cands = [cand(1, saved_text), *CANDS[1:]]
+    d = good()
+    d["text"] = d["text"].replace("{{palabra}}", "{{" + form + "}}")
+    d["words"][0].update(candidate=saved_text, form=form)
+    assert len(wp.validate(d, cands)["used"]) == 6
+
+
+def test_punctuation_rule_keeps_different_words_apart():
+    assert not wp.related("Why do they", cand(1, "Why don't we...?"))
+    assert wp.norm("...") == "..."  # пустой нормы не бывает
+    assert wp.norm("bogʻ") != wp.norm("bog")  # апостроф на краю — часть слова
+
+
+def test_failed_lesson_moves_on_to_the_next_language(net, monkeypatch):
+    monkeypatch.setattr(llm, "complete_json_chain", lambda *a, **k: {"text": "short"})
+    assert wp.run({"words_lang_index": 0}, utc(10, 8)) == 0
+    assert saved[-1]["words_lang_index"] == 1 and "_words_chosen_index" not in saved[-1]

@@ -139,3 +139,23 @@ def test_unknown_provider_rejected(monkeypatch):
     monkeypatch.setenv("LLM_PROVIDERS", "nope")
     with pytest.raises(ValueError):
         llm.get_chain()
+
+
+def test_chain_tells_the_model_why_the_reply_was_rejected():
+    prompts = []
+
+    class Provider:
+        name = "a"
+
+        def complete_json(self, prompt, **kwargs):
+            prompts.append(prompt)
+            return {"n": len(prompts)}
+
+    def validate(data):
+        if data["n"] < 3:
+            raise ValueError(f"bad {data['n']}")
+
+    assert llm.complete_json_chain("ask", chain=[Provider()], validate=validate) == {"n": 3}
+    assert prompts[0] == "ask"
+    assert prompts[1].startswith("ask\n") and "bad 1" in prompts[1]
+    assert "bad 2" in prompts[2] and "bad 1" not in prompts[2]  # только последняя причина
