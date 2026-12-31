@@ -229,15 +229,17 @@ def complete_json_chain(prompt, temperature=0.3, timeout=None, chain=None, valid
         kwargs = {"temperature": temperature}
         if timeout:
             kwargs["timeout"] = timeout
-        attempts = 0
+        attempts, ask = 0, prompt
         while True:
             started = time.monotonic()
             try:
-                data = provider.complete_json(prompt, **kwargs)
+                data = provider.complete_json(ask, **kwargs)
                 if validate:
                     try:
                         validate(data)
                     except Exception as e:
+                        # тот же промпт даёт ту же ошибку: в повторе называем причину отказа
+                        ask = f"{prompt}\n\nYour previous reply was rejected: {e}. Reply again and avoid this problem."
                         raise LlmBadOutput(f"invalid structure: {e}") from e
                 print(f"LLM provider {provider.name}: ok in {time.monotonic() - started:.1f}s")
                 return data

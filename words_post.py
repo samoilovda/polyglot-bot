@@ -116,9 +116,13 @@ Reply with JSON only:
 _APOS = str.maketrans({c: "\u02bb" for c in "\u2018\u2019\u0027\u02bc\u0060"})
 
 
+_EDGE_PUNCT = " \t\n.,…?!¿¡:;\"“”„«»()[]-–—"
+
+
 def norm(s):
-    """Сравнение слов: регистр, пробелы и все варианты узбекского апострофа (oʻ, o', o‘ …) считаются одним."""
-    return re.sub(r"\s+", " ", s.strip().casefold().translate(_APOS))
+    """Сравнение слов: регистр, пробелы, пунктуация по краям («Why don't we...?») и варианты узбекского апострофа не важны."""
+    s = re.sub(r"\s+", " ", s.strip().casefold().translate(_APOS))
+    return s.strip(_EDGE_PUNCT) or s
 
 
 def related(form, candidate):
@@ -286,6 +290,8 @@ def run(state, now=None):
     except RuntimeError as e:
         print(f"{e}; skipping this slot.")
         main.alert(f"polyglot-bot words: {e}; slot {words_slot} skipped.")
+        if chosen_index is not None:  # одно неудобное слово не должно останавливать остальные языки
+            state["words_lang_index"] = (chosen_index + 1) % len(LANG_ORDER)
         skip_slot()
         return 0
     message = format_message(lang, lesson)
